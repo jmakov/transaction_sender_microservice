@@ -1,0 +1,57 @@
+# Run the first implementation slice
+
+## Exercise both networks locally
+
+Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It applies and rolls back the migration on an empty PostgreSQL database, reapplies it, verifies that a populated rollback is refused, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
+
+With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo +stable nextest run --workspace --all-targets`. Each integration test creates its own schema. Run `cargo +nightly test --doc --workspace` separately to check the single-use dispatch permit.
+
+## Start the HTTP service
+
+Use two local test EVM nodes supporting type-2 transactions, finalized headers, `eth_maxPriorityFeePerGas`, hash-pinned account queries (EIP-1898) and historical block retrieval. Fund the dedicated test accounts before starting. Configure the private keys in the named environment variables and set `ACCOUNT` below to the derived 0x-prefixed address. The same address can own an independent nonce lane on each chain. Additional entries in either `senders` array enable more accounts.
+
+```sh
+export DATABASE_URL='postgres://sender:local-test@127.0.0.1:5432/sender_test?sslmode=disable'
+export SLOW_RPC=http://127.0.0.1:8545 FAST_RPC=http://127.0.0.1:8546
+# Set ACCOUNT and LOCAL_TEST_KEY from your local simulator.
+export SENDER_NETWORKS="$(cat <<EOF
+[
+  {"name":"slow","chain_id":31337,"rpc_env":"SLOW_RPC","finality":"finalized_head","retry_heads":2,
+   "senders":[{"address":"${ACCOUNT}","key_env":"LOCAL_TEST_KEY","fee_ceiling_wei":"3000000000000000"}]},
+  {"name":"fast","chain_id":31338,"rpc_env":"FAST_RPC","finality":"finalized_head","retry_heads":12,
+   "surcharge_estimate_wei":"101",
+   "senders":[{"address":"${ACCOUNT}","key_env":"LOCAL_TEST_KEY","fee_ceiling_wei":"300000000000000"}]}
+]
+EOF
+)"
+dbmate --no-dump-schema migrate
+cargo +stable run -p transaction-sender
+```
+
+The default listener is `127.0.0.1:8080`. `SENDER_LISTEN` can select another loopback address. Only the trusted solver should have local write access. RPC URLs, signing keys, signed envelopes and database backups require the same access boundary as the sender. A restored or incomplete database requires manual reconciliation against every possibly published nonce before starting the process. The service assumes complete local ownership history.
+
+## Submit and retrieve a receipt
+
+```sh
+curl -i http://127.0.0.1:8080/transactions \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-fill-1' \
+  -d "{\"network\":\"slow\",\"sender\":\"${ACCOUNT}\",\"to\":\"${ACCOUNT}\",\"value\":\"0\",\"data\":\"0x\"}"
+```
+
+A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET that path. Retry a lost POST using the same body and key. A conflicting key binding returns `409`. Unsupported network/account pairs return `422`. New work at the per-lane limit returns `429`. Matching replays still recover the original ID. Wei values are unsigned decimal strings. The optional fields `execution_fee_ceiling_wei` and `send_deadline_ms` can tighten the configured fee ceiling and 90-second send window. Deadlines are Unix milliseconds.
+
+| GET result | Solver interpretation |
+|---|---|
+| `accepted` or `signed` | Durable request. Signing alone establishes no broadcast. |
+| `tracking` with `receipt: null` | A dispatch may have reached the node. Inspect `active_sends`, `reason` and `broadcast_calls`. A later receipt can still arrive. |
+| `included` | Provisional inclusion. Check receipt status and canonicality. Retractions and earlier block observations remain in `history`. |
+| `final` | Verified finalized ancestry and block membership. Receipt status `0x1` means EVM success, `0x0` means revert. The solver verifies business effects. |
+| `expired_before_broadcast` or `refused` | No dispatch claim committed. The request keeps its ID. A never-dispatched nonce can be reassigned. |
+| `disputed` or `lane_frozen: true` | Contradictory evidence or unexplained nonce ownership requires reconciliation. Inspect retained evidence. Other lanes continue. |
+
+## Implemented boundaries
+
+- One supervisor per database, multiple chain/account lanes. Integer wei arithmetic, a 20% gas-limit margin and `2 × base fee + tip` bound execution fees. New reservations use a finalized, hash-pinned balance. The fast fixture also reserves its configured surcharge estimate plus 25%, rounded up. This is a scripted estimate. A real rollup profile needs a suitable live estimator.
+- Each profile may set positive `max_broadcast_calls` and `send_window_ms`. The defaults are four calls including the first, and 90,000 ms. Admission snapshots both limits. Replays wait for the configured number of advancing heads and reconcile the hash before sending. A lost or ambiguous reply retains the nonce and native hold. Fee-only repricing is the next retry extension.
+- The API exposes included and finalized milestones. It retains distinct receipt observations, provider extensions privately, and material assessment changes. A finalized-history contradiction freezes the lane. The published evidence never authorizes financial settlement.
+- RPC polling and database admission are bounded per lane. Retrieval reads PostgreSQL. Neither target throughput nor p99 latency has been measured. Shared head caching, head-driven wakeups, SSE replay, the intermediate safe milestone and OTLP export to OpenObserve remain follow-up work. [Measurement workload](problem-space.md) · [Observability plan](observability.md)

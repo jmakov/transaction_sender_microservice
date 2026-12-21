@@ -1,0 +1,184 @@
+//! A bounded JSON-RPC transport. Each permit corresponds to one raw send HTTP call.
+use alloy::primitives;
+use eyre::OptionExt;
+use serde_json::json;
+use std::time;
+
+#[derive(Clone)]
+pub(crate) struct Client {
+    http: reqwest::Client,
+    url: reqwest::Url,
+}
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Error {
+    #[error("RPC unavailable or invalid response")]
+    Unavailable,
+    #[error("RPC refused request with code {0}")]
+    Refused(i64),
+}
+impl Client {
+    pub fn new(url: &str) -> eyre::Result<Self> {
+        let url = reqwest::Url::parse(url).map_err(|_| eyre::eyre!("invalid RPC URL"))?;
+        eyre::ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "expected HTTP RPC"
+        );
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(time::Duration::from_secs(5))
+            .build()?;
+        Ok(Self { http, url })
+    }
+    pub async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T, Error> {
+        let mut res = self
+            .http
+            .post(self.url.clone())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if !res.status().is_success() {
+            return Err(Error::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|_| Error::Unavailable)? {
+            if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return Err(Error::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        if data["id"] != 1 || data["jsonrpc"] != "2.0" {
+            return Err(Error::Unavailable);
+        }
+        if let Some(e) = data.get("error") {
+            return Err(Error::Refused(
+                e["code"].as_i64().ok_or(Error::Unavailable)?,
+            ));
+        }
+        serde_json::from_value(data.get_mut("result").ok_or(Error::Unavailable)?.take())
+            .map_err(|_| Error::Unavailable)
+    }
+    pub async fn chain(&self) -> eyre::Result<u64> {
+        Ok(self
+            .call::<primitives::U64>("eth_chainId", json!([]))
+            .await?
+            .to())
+    }
+    pub async fn block(&self, tag: &str) -> eyre::Result<Block> {
+        self.call::<Option<Block>>("eth_getBlockByNumber", json!([tag, false]))
+            .await?
+            .ok_or_eyre("block unavailable")
+    }
+    pub async fn pinned_nonce(
+        &self,
+        address: primitives::Address,
+        at: serde_json::Value,
+    ) -> eyre::Result<u64> {
+        Ok(self
+            .call::<primitives::U64>("eth_getTransactionCount", json!([address, at]))
+            .await?
+            .to())
+    }
+    /// Walk actual parent links to the requested height. A shorter head proves nothing.
+    pub async fn ancestor(&self, mut head: Block, number: u64) -> eyre::Result<Option<Block>> {
+        if head.height() < number {
+            return Ok(None);
+        }
+        while head.height() > number {
+            let parent = self
+                .call::<Option<Block>>("eth_getBlockByHash", json!([head.parent_hash, false]))
+                .await?
+                .ok_or_eyre("missing ancestor")?;
+            eyre::ensure!(
+                parent.hash == head.parent_hash
+                    && parent.height().checked_add(1) == Some(head.height()),
+                "inconsistent ancestry"
+            );
+            head = parent;
+        }
+        Ok(Some(head))
+    }
+}
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Block {
+    pub hash: primitives::B256,
+    pub parent_hash: primitives::B256,
+    pub number: primitives::U64,
+    pub base_fee_per_gas: primitives::U128,
+    pub transactions: Vec<primitives::B256>,
+}
+impl Block {
+    pub fn height(&self) -> u64 {
+        self.number.to()
+    }
+    pub fn at(&self) -> serde_json::Value {
+        json!({"blockHash":self.hash,"requireCanonical":true})
+    }
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Receipt {
+    pub transaction_hash: primitives::B256,
+    pub block_hash: primitives::B256,
+    pub block_number: primitives::U64,
+    pub status: primitives::U64,
+    pub from: primitives::Address,
+    pub to: primitives::Address,
+    pub transaction_index: primitives::U64,
+    pub gas_used: primitives::U64,
+    pub cumulative_gas_used: primitives::U64,
+    pub effective_gas_price: primitives::U128,
+    pub logs: Vec<Log>,
+    pub contract_address: Option<primitives::Address>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs_bloom: Option<primitives::Bloom>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub tx_type: Option<primitives::U64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l1_fee: Option<primitives::U256>,
+    #[serde(flatten, skip_serializing)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Log {
+    pub address: primitives::Address,
+    pub topics: Vec<primitives::B256>,
+    pub data: primitives::Bytes,
+    pub log_index: Option<primitives::U64>,
+    pub transaction_index: Option<primitives::U64>,
+    pub transaction_hash: Option<primitives::B256>,
+    pub block_hash: Option<primitives::B256>,
+    pub block_number: Option<primitives::U64>,
+    pub removed: Option<bool>,
+    #[serde(flatten, skip_serializing)]
+    extensions: serde_json::Map<String, serde_json::Value>,
+}
+impl Receipt {
+    /// Keep provider extensions as private evidence. Expose typed receipt and log fields to clients.
+    pub fn source(&self) -> eyre::Result<serde_json::Value> {
+        let mut v = serde_json::to_value(self)?;
+        v.as_object_mut()
+            .ok_or_eyre("receipt object required")?
+            .extend(self.extensions.clone());
+        for (out, log) in v["logs"]
+            .as_array_mut()
+            .ok_or_eyre("receipt logs required")?
+            .iter_mut()
+            .zip(&self.logs)
+        {
+            out.as_object_mut()
+                .ok_or_eyre("log object required")?
+                .extend(log.extensions.clone());
+        }
+        Ok(v)
+    }
+}

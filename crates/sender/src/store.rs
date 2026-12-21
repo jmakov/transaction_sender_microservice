@@ -1,0 +1,356 @@
+//! Transaction boundaries for signing, dispatch ownership, expiry and receipt publication.
+use crate::{config, model, rpc};
+use alloy::primitives;
+use eyre::OptionExt;
+use serde_json::json;
+use sqlx::Row;
+
+type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
+
+pub struct Funds {
+    pub finalized_nonce: u64,
+    pub balance: primitives::U256,
+    pub checkpoint: serde_json::Value,
+}
+pub async fn lock_lane(tx: &mut Tx<'_>, l: &config::Lane) -> eyre::Result<sqlx::postgres::PgRow> {
+    Ok(sqlx::query("SELECT start_nonce::text,checkpoint,frozen FROM sender_lanes WHERE chain=$1 AND sender=$2 FOR UPDATE")
+        .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_one(&mut **tx).await?)
+}
+
+/// An opaque attempt reference recovered from a committed row. A dispatch rechecks ownership.
+pub(crate) struct CommittedAttempt(uuid::Uuid);
+pub async fn recover(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+) -> eyre::Result<Option<CommittedAttempt>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .map(CommittedAttempt))
+}
+/// Acquires the lane before the request. RPC I/O occurs outside this critical section.
+pub async fn sign(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    id: uuid::Uuid,
+    intent: &model::Intent,
+    quote: &model::Quote,
+    f: &Funds,
+) -> eyre::Result<Option<CommittedAttempt>> {
+    let mut tx = pool.begin().await?;
+    let lane = lock_lane(&mut tx, l).await?;
+    if lane.try_get::<bool, _>("frozen")?
+        || lane
+            .try_get::<Option<serde_json::Value>, _>("checkpoint")?
+            .as_ref()
+            != Some(&f.checkpoint)
+    {
+        return Ok(None);
+    }
+    let row=sqlx::query("SELECT fee_ceiling FROM intents WHERE id=$1 AND chain=$2 AND sender=$3 AND stage='accepted'
+        AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint FOR UPDATE")
+        .bind(id).bind(l.chain.to_string()).bind(l.address.to_string()).fetch_optional(&mut *tx).await?;
+    let Some(row) = row else { return Ok(None) };
+    let ceiling = row
+        .try_get::<String, _>("fee_ceiling")?
+        .parse::<primitives::U256>()?
+        .min(l.ceiling);
+    let hold = intent
+        .value
+        .checked_add(quote.execution())
+        .and_then(|n| n.checked_add(l.surcharge));
+    if quote.execution() > ceiling || hold.is_none() {
+        sqlx::query("UPDATE intents SET stage='refused',reason='fee_or_amount_exceeds_authorization', revision=revision+1 WHERE id=$1")
+            .bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let hold = hold.ok_or_eyre("checked hold unavailable")?;
+    let row=sqlx::query("SELECT coalesce(sum(native_hold) FILTER (WHERE stage<>'final' OR nonce >= $3::text::numeric),0)::text AS spent,
+        coalesce((SELECT min(candidate)::text FROM
+            (SELECT $3::text::numeric AS candidate UNION ALL SELECT nonce+1 FROM intents
+              WHERE chain=$1 AND sender=$2 AND owned AND nonce >= $3::text::numeric) candidates
+            WHERE NOT EXISTS (SELECT FROM intents i WHERE i.chain=$1 AND i.sender=$2 AND i.owned AND i.nonce=candidate)), $3) AS next
+        FROM intents WHERE chain=$1 AND sender=$2 AND owned")
+        .bind(l.chain.to_string()).bind(l.address.to_string()).bind(f.finalized_nonce.to_string()).fetch_one(&mut *tx).await?;
+    let used = row
+        .try_get::<String, _>("spent")?
+        .parse::<primitives::U256>()?;
+    if f.balance
+        .checked_sub(used)
+        .is_none_or(|available| available < hold)
+    {
+        sqlx::query("UPDATE intents SET reason='waiting_for_native_funds', revision=revision+1 WHERE id=$1 AND reason IS DISTINCT FROM 'waiting_for_native_funds'")
+            .bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let nonce = row.try_get::<String, _>("next")?.parse::<u64>()?;
+    eyre::ensure!(nonce < u64::MAX, "nonce space exhausted");
+    let (bytes, hash) = quote.sign(intent, l, nonce)?;
+    sqlx::query("UPDATE intents SET stage='signed',reason=NULL,owned=true,nonce=$2::text::numeric,native_hold=$3::text::numeric,
+        signed_bytes=$4,hash=$5,execution_fee=$6::text::numeric,revision=revision+1 WHERE id=$1")
+        .bind(id).bind(nonce.to_string()).bind(hold.to_string()).bind(bytes).bind(hash.to_string()).bind(quote.execution().to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(CommittedAttempt(id)))
+}
+
+/// The only value that can dispatch an envelope. Consuming it prevents a second call on the same claim.
+///
+/// ```compile_fail,E0382
+/// use transaction_sender::worker;
+/// async fn send_twice(permit:worker::DispatchPermit<'_>, pool:&sqlx::PgPool) -> eyre::Result<()> {
+///     permit.send(pool).await?;
+///     permit.send(pool).await
+/// }
+/// ```
+pub struct DispatchPermit<'lane> {
+    id: uuid::Uuid,
+    bytes: primitives::Bytes,
+    hash: primitives::B256,
+    deadline: std::time::Instant,
+    lane: &'lane config::Lane,
+}
+impl CommittedAttempt {
+    pub async fn claim<'lane>(
+        self,
+        pool: &sqlx::PgPool,
+        l: &'lane config::Lane,
+        head: u64,
+    ) -> eyre::Result<Option<DispatchPermit<'lane>>> {
+        let mut tx = pool.begin().await?;
+        if lock_lane(&mut tx, l).await?.try_get::<bool, _>("frozen")? {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let row=sqlx::query("UPDATE intents SET calls=calls+1,stage='tracking',revision=revision+1,
+            reason=CASE WHEN calls=call_limit-1 THEN 'attempt_budget_exhausted' ELSE 'dispatch_outcome_unknown' END,last_send_head=$4::text::numeric
+            WHERE id=$1 AND chain=$2 AND sender=$3 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
+            AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
+            AND (last_send_head IS NULL OR last_send_head+$5::text::numeric <= $4::text::numeric)
+            AND execution_fee <= $6::text::numeric AND native_hold-(body->>'value')::numeric-execution_fee >= $7::text::numeric
+            RETURNING signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
+            .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.to_string()).bind(l.retry_heads.to_string())
+            .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else { return Ok(None) };
+        let bytes: Vec<u8> = row.try_get("signed_bytes")?;
+        let hash = row.try_get::<String, _>("hash")?.parse()?;
+        let remaining = u64::try_from(row.try_get::<i64, _>("remaining_ms")?)?;
+        let deadline = started
+            .checked_add(std::time::Duration::from_millis(remaining))
+            .ok_or_eyre("deadline overflow")?;
+        tx.commit().await?;
+        tracing::info!(id=%self.0,chain=l.chain,%hash,event="dispatch.claimed");
+        Ok(Some(DispatchPermit {
+            id: self.0,
+            bytes: bytes.into(),
+            hash,
+            deadline,
+            lane: l,
+        }))
+    }
+}
+impl DispatchPermit<'_> {
+    /// Begin the single authorized RPC call while this request can still be dispatched.
+    pub async fn send(self, pool: &sqlx::PgPool) -> eyre::Result<()> {
+        let l = self.lane;
+        if std::time::Instant::now() >= self.deadline {
+            return Ok(());
+        }
+        match l
+            .rpc
+            .call::<primitives::B256>("eth_sendRawTransaction", json!([self.bytes]))
+            .await
+        {
+            Ok(h) if h == self.hash => {
+                sqlx::query("UPDATE intents SET reason='rpc_acknowledged',revision=revision+1 WHERE id=$1 AND stage='tracking' AND calls<call_limit AND reason='dispatch_outcome_unknown'")
+                    .bind(self.id).execute(pool).await?;
+            }
+            Ok(h) => {
+                dispute(
+                    pool,
+                    l,
+                    self.id,
+                    json!({"unexpected_ack":h}),
+                    "wrong_broadcast_hash",
+                )
+                .await?;
+            }
+            Err(_) => tracing::warn!(id=%self.id,event="rpc.broadcast_unacknowledged"),
+        }
+        Ok(())
+    }
+}
+pub async fn expire(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
+    sqlx::query("UPDATE intents SET stage=CASE WHEN calls=0 THEN 'expired_before_broadcast' ELSE stage END,
+        owned=(calls>0),native_hold=CASE WHEN calls=0 THEN 0 ELSE native_hold END,
+        reason='send_deadline_elapsed',revision=revision+1 WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
+        AND calls<call_limit AND cutoff_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint AND reason IS DISTINCT FROM 'send_deadline_elapsed'")
+        .bind(l.chain.to_string()).bind(l.address.to_string()).execute(pool).await?;
+    Ok(())
+}
+async fn record(
+    tx: &mut Tx<'_>,
+    id: uuid::Uuid,
+    evidence: &serde_json::Value,
+) -> eyre::Result<bool> {
+    let n = sqlx::query(
+        "INSERT INTO observations(request_id,evidence) SELECT $1,$2 WHERE NOT EXISTS
+        (SELECT FROM observations WHERE request_id=$1 AND evidence=$2)",
+    )
+    .bind(id)
+    .bind(evidence)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+pub async fn dispute(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    id: uuid::Uuid,
+    evidence: serde_json::Value,
+    reason: &str,
+) -> eyre::Result<()> {
+    let mut tx = pool.begin().await?;
+    lock_lane(&mut tx, l).await?;
+    sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
+        .bind(l.chain.to_string())
+        .bind(l.address.to_string())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE intents SET stage='disputed',canonicality='unknown',finality='unconfirmed',reason=$2,revision=revision+1 WHERE id=$1")
+        .bind(id).bind(reason).execute(&mut *tx).await?;
+    record(&mut tx, id, &evidence).await?;
+    tx.commit().await?;
+    tracing::error!(%id,reason,event="lane.evidence_disputed");
+    Ok(())
+}
+/// Persist receipt contents first. A material disagreement for the same inclusion remains disputed.
+pub async fn observe(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    id: uuid::Uuid,
+    r: &rpc::Receipt,
+) -> eyre::Result<bool> {
+    let value = serde_json::to_value(r)?;
+    let evidence = json!({"receipt":value,"source":r.source()?});
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT stage,receipt FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stage: String = row.try_get("stage")?;
+    if stage == "disputed" {
+        return Ok(false);
+    }
+    let conflict: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM observations WHERE request_id=$1
+            AND evidence->'receipt'->>'blockHash'=$2 AND evidence->'source'<>$3)",
+    )
+    .bind(id)
+    .bind(r.block_hash.to_string())
+    .bind(&evidence["source"])
+    .fetch_one(&mut *tx)
+    .await?;
+    if conflict {
+        tx.rollback().await?;
+        dispute(pool, l, id, evidence, "conflicting_receipt").await?;
+        return Ok(false);
+    }
+    let fresh = record(&mut tx, id, &evidence).await?;
+    let current: Option<serde_json::Value> = row.try_get("receipt")?;
+    // A withdrawn or previously superseded receipt needs new ancestry evidence to be reinstated.
+    if fresh && current.is_none() && stage != "final" {
+        sqlx::query("UPDATE intents SET receipt=$2,stage='included',canonicality='unknown',finality='included',reason=NULL,revision=revision+1 WHERE id=$1")
+            .bind(id).bind(value).execute(&mut *tx).await?;
+    } else if fresh {
+        sqlx::query("UPDATE intents SET revision=revision+1 WHERE id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+pub async fn assess(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    id: uuid::Uuid,
+    r: &rpc::Receipt,
+    canonical: bool,
+    finalized: bool,
+    anchor: primitives::B256,
+) -> eyre::Result<()> {
+    let mut tx = pool.begin().await?;
+    let mut finalized_nonce = None;
+    if finalized {
+        let lane = lock_lane(&mut tx, l).await?;
+        let checkpoint = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")?;
+        let Some(checkpoint) = checkpoint else {
+            return Ok(());
+        };
+        if lane.try_get::<bool, _>("frozen")? || checkpoint["hash"] != json!(anchor) {
+            return Ok(());
+        }
+        finalized_nonce = Some(serde_json::from_value::<u64>(checkpoint["nonce"].clone())?);
+    }
+    let row = sqlx::query(
+        "SELECT stage,receipt,canonicality,finality,nonce::text FROM intents WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stage: String = row.try_get("stage")?;
+    if stage == "final" || stage == "disputed" {
+        return Ok(());
+    }
+    let slot = row.try_get::<String, _>("nonce")?.parse::<u64>()?;
+    if finalized_nonce.is_some_and(|n| n <= slot) {
+        tx.rollback().await?;
+        dispute(
+            pool,
+            l,
+            id,
+            json!({"finalized_head":anchor,"account_nonce":finalized_nonce,"slot":slot}),
+            "finalized_nonce_conflict",
+        )
+        .await?;
+        return Ok(());
+    }
+    let current: Option<serde_json::Value> = row.try_get("receipt")?;
+    let value = serde_json::to_value(r)?;
+    let (next, canon, milestone, receipt) = if canonical {
+        (
+            if finalized { "final" } else { "included" },
+            "canonical",
+            if finalized { "finalized" } else { "included" },
+            Some(&value),
+        )
+    } else {
+        if current.as_ref() != Some(&value) {
+            return Ok(());
+        }
+        ("tracking", "orphaned", "unconfirmed", None)
+    };
+    if current.as_ref() == receipt
+        && row.try_get::<String, _>("canonicality")? == canon
+        && row.try_get::<String, _>("finality")? == milestone
+    {
+        return Ok(());
+    }
+    // A branch can leave, return, then leave again. Each actual projection change gets a history entry.
+    sqlx::query("INSERT INTO observations(request_id,evidence) VALUES($1,$2)")
+        .bind(id).bind(json!({"block_hash":r.block_hash,"canonicality":canon,"finality":milestone,"anchor":anchor}))
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE intents SET stage=$2,canonicality=$3,finality=$4,receipt=$5,reason=NULL,revision=revision+1 WHERE id=$1")
+        .bind(id).bind(next).bind(canon).bind(milestone).bind(receipt).execute(&mut *tx).await?;
+    tx.commit().await?;
+    tracing::info!(%id,canonicality=canon,finality=milestone,event="receipt.assessed");
+    Ok(())
+}

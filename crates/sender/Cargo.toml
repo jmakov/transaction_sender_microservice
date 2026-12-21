@@ -1,0 +1,25 @@
+[package]
+name = "transaction-sender"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alloy = { version = "2.9", default-features = false, features = ["std", "serde", "consensus", "eips", "secp256k1"] }
+axum = "0.8"
+eyre = "0.6"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+secp256k1 = { version = "0.31", features = ["global-context", "recovery"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "json", "uuid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+proptest = "1"

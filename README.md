@@ -1,0 +1,21 @@
+# Transaction sender
+
+Rust HTTP service for a trusted solver. It accepts a transfer or contract call, signs it with a configured EVM account, and publishes execution evidence under a durable request ID.
+
+## Usage
+
+Run the acceptance suite from this directory with Rust stable, cargo-nextest and Podman.
+
+```sh
+./scripts/check-postgres.sh
+```
+
+The script starts disposable PostgreSQL. The tests start two scripted EVM RPC endpoints on loopback. For service configuration and POST/GET examples, see the [local usage guide](docs/running.md).
+
+## Design
+
+PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
+
+The first slice includes polling, exact-byte retries, provisional receipts, reorg history, finalized success and revert receipts, and crash recovery. Fee-only replacements, SSE delivery, OpenObserve export and measured throughput remain planned. See the [design decisions](docs/problem-space.md), [security and failure cases](docs/design-considerations.md), and [implemented boundaries](docs/running.md#implemented-boundaries).
+
+Codex assisted with the architecture, implementation and local fixture tests.
