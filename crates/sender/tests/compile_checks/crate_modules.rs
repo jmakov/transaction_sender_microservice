@@ -1,5 +1,6 @@
-// Compile the real modules as siblings of the doctest. Importing the public library
-// would only check that external callers cannot name its private modules.
+/// Give doctests the same crate-level access as a worker calling a sibling module.
+/// Importing only the public library could make a negative example fail at the
+/// module boundary before it exercises the restricted constructor or method.
 #[path = "../../src"]
 mod sender {
     pub(crate) mod api;

@@ -15,8 +15,10 @@ use sqlx::Row;
 /// }
 /// ```
 ///
+/// Private fields prevent a caller from inventing a permit without debiting the call budget.
+///
 /// ```compile_fail,E0451
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn skip_claim(lane: &config::RestoredLane, deadline: std::time::Instant) {
 ///     let forged = store::DispatchPermit {
 ///         id: uuid::Uuid::nil(),

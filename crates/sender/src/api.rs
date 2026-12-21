@@ -11,7 +11,7 @@ type State = sync::Arc<config::RestoredLanes>;
 /// Build routes only for lanes reconciled with the database they will use.
 ///
 /// ```compile_fail,E0308
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn skip_restore(profiles: config::ConfiguredLanes) {
 ///     api::router(profiles);
 /// }
@@ -208,8 +208,10 @@ async fn status(
     Ok(axum::Json(status))
 }
 
+/// Exercise admission limits without a database or a live sender.
 #[cfg(test)]
 mod tests {
+    /// Inclusion frees a send slot while the outstanding limit still bounds observation work.
     #[test]
     fn send_and_observation_limits_are_independent() {
         assert!(super::check_capacity(0, 4096, 131_072).is_ok());

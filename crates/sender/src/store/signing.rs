@@ -10,7 +10,7 @@ use sqlx::Row;
 /// The configured key has no public extraction or arbitrary signing operation.
 ///
 /// ```compile_fail,E0624
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn skip_reservation(quote: model::Quote, intent: &model::Intent, lane: &config::Lane) {
 ///     quote.sign(intent, lane, 0);
 /// }
@@ -26,8 +26,10 @@ impl From<secp256k1::SecretKey> for Signer {
 
 /// A stored request on a reconciled lane, before the node has estimated its gas.
 ///
+/// Only a successful preflight can expose the commit operation.
+///
 /// ```compile_fail,E0599
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn skip_preflight(request: store::signing::AcceptedIntent<'_>) {
 ///     request.commit().await;
 /// }
@@ -43,8 +45,10 @@ pub(crate) struct AcceptedIntent<'pass> {
 
 /// The quote travels with the exact request and pass used to obtain it.
 ///
+/// A caller must handle each declined step before sending the committed envelope.
+///
 /// ```no_run
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn advance(request: store::signing::AcceptedIntent<'_>) -> eyre::Result<()> {
 ///     if let Some(ready) = request.preflight().await?
 ///         && let Some(attempt) = ready.commit().await?
@@ -57,8 +61,10 @@ pub(crate) struct AcceptedIntent<'pass> {
 /// # fn main() {}
 /// ```
 ///
+/// Committing consumes the preflight result so a second reservation needs a fresh check.
+///
 /// ```compile_fail,E0382
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn duplicate(request: store::signing::PreflightedIntent<'_>) -> eyre::Result<()> {
 ///     request.commit().await?;
 ///     request.commit().await?;
@@ -67,8 +73,10 @@ pub(crate) struct AcceptedIntent<'pass> {
 /// # fn main() {}
 /// ```
 ///
+/// A caller cannot pair an arbitrary quote with an accepted request.
+///
 /// ```compile_fail,E0451
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn invent_quote(accepted: store::signing::AcceptedIntent<'_>, quote: model::Quote) {
 ///     let _forged = store::signing::PreflightedIntent { accepted, quote };
 /// }
@@ -268,10 +276,13 @@ impl model::Quote {
     }
 }
 
+/// Verify signed envelopes independently of an RPC provider.
 #[cfg(test)]
 mod tests {
     use alloy::consensus::Transaction;
     use alloy::consensus::transaction::SignerRecoverable;
+
+    /// Reusing a fixture key across networks must still produce a chain-specific signature.
     #[test]
     fn signed_intent_binds_the_configured_chain_and_sender() -> eyre::Result<()> {
         use alloy::primitives;

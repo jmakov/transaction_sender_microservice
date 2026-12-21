@@ -145,8 +145,10 @@ pub async fn cover_surcharges(
 
 /// A durable attempt binds its request to the exact pass that signed or recovered it.
 ///
+/// A fresh dispatch claim requires a new attempt handle.
+///
 /// ```compile_fail,E0382
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn double_claim(attempt: store::CommittedAttempt<'_>) -> eyre::Result<()> {
 ///     attempt.claim().await?;
 ///     attempt.claim().await?;
@@ -161,8 +163,10 @@ pub(crate) struct CommittedAttempt<'pass> {
 
 /// Reopen a committed signature only after checking for an intervening receipt.
 ///
+/// A request ID alone cannot establish that recovery is safe.
+///
 /// ```compile_fail,E0308
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn skip_reconciliation(id: uuid::Uuid) {
 ///     store::recover(id).await;
 /// }
@@ -546,23 +550,27 @@ pub async fn observe(
 /// Only one sealed assessment carries all inputs to the publication transaction.
 ///
 /// ```no_run
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn persist(proof: worker::branch::Assessment<'_>) -> eyre::Result<()> {
 ///     store::assess(proof).await
 /// }
 /// # fn main() {}
 /// ```
 ///
+/// An observed receipt still needs proof of membership in a verified branch.
+///
 /// ```compile_fail,E0308
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn skip_membership(receipt: worker::ObservedReceipt) {
 ///     store::assess(receipt).await;
 /// }
 /// # fn main() {}
 /// ```
 ///
+/// A block hash and contents alone cannot prove finality.
+///
 /// ```compile_fail,E0433
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn fabricate(block: &rpc::Block) {
 ///     let proof = store::BranchEvidence::Finalized {
 ///         checkpoint: block.hash, block: block.evidence(),
@@ -571,8 +579,10 @@ pub async fn observe(
 /// # fn main() {}
 /// ```
 ///
+/// A caller cannot substitute another receipt, block or database at publication time.
+///
 /// ```compile_fail,E0061
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn substitute(pool: &sqlx::PgPool, lane: &config::Lane, id: uuid::Uuid,
 ///                     receipt: &rpc::Receipt, block: &rpc::Block,
 ///                     proof: worker::branch::Assessment<'_>) {

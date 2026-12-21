@@ -55,7 +55,7 @@ fn default_max_outstanding_requests() -> u32 {
 /// Runtime capabilities for one chain/account pair. The signer and RPC URL stay private.
 ///
 /// ```compile_fail,E0308
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn extract_key(profile: &config::Lane) -> &secp256k1::SecretKey {
 ///     &profile.signer
 /// }

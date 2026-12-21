@@ -20,23 +20,27 @@ pub(crate) struct BranchProof {
 /// Internal callers use specific reads. Only a committed claim authorizes a raw send.
 ///
 /// ```no_run
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn dispatch(permit: store::DispatchPermit<'_>) -> eyre::Result<()> {
 ///     permit.send().await
 /// }
 /// # fn main() {}
 /// ```
 ///
+/// A generic method call would let a read client send unclaimed bytes.
+///
 /// ```compile_fail,E0599
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn bypass(client: &rpc::Client) -> Result<String, rpc::Error> {
 ///     client.call("eth_sendRawTransaction", serde_json::json!(["0x"])).await
 /// }
 /// # fn main() {}
 /// ```
 ///
+/// A second generic request entry point would create the same bypass.
+///
 /// ```compile_fail,E0599
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn untyped(client: &rpc::Client) {
 ///     client.request("eth_sendRawTransaction", serde_json::json!(["0x"])).await;
 /// }
@@ -226,7 +230,7 @@ impl Client {
     /// A pending nonce cannot stand in for the account state at a particular block.
     ///
     /// ```compile_fail,E0308
-    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
     /// async fn unpinned(client: &rpc::Client, sender: alloy::primitives::Address) {
     ///     client.pinned_nonce(sender, serde_json::json!("pending")).await;
     /// }
@@ -335,8 +339,10 @@ impl Client {
 /// Consume the claim even if its deadline passed or the provider loses the reply.
 /// Both the RPC endpoint and the bytes come from the same claim.
 ///
+/// Raw signed bytes alone carry no proof that a call was debited.
+///
 /// ```compile_fail,E0308
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn bypass(bytes: alloy::primitives::Bytes) {
 ///     rpc::broadcast(bytes).await;
 /// }
@@ -523,6 +529,7 @@ impl Receipt {
     }
 }
 
+/// Exercise untrusted provider data before it can affect signing or publication.
 #[cfg(test)]
 mod tests {
     use alloy::primitives;
@@ -530,6 +537,7 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config { rng_seed: proptest::test_runner::RngSeed::Fixed(24302), ..Default::default() })]
+        /// Even a null result conflicts with an error. Accepting both could misclassify a refusal.
         #[test]
         fn result_and_error_are_mutually_exclusive(code in proptest::num::i32::ANY, result in proptest::option::of(proptest::num::u64::ANY)) {
             let mut reply = json!({"jsonrpc":"2.0","id":1,"result":result});
@@ -543,6 +551,7 @@ mod tests {
         }
     }
 
+    /// Allow missing log indices while rejecting inconsistent order, bloom or revert evidence.
     #[test]
     fn receipt_preserves_unknown_log_positions_and_checks_supplied_positions() -> eyre::Result<()> {
         let event = json!({"address":primitives::Address::ZERO, "topics":[], "data":"0x"});

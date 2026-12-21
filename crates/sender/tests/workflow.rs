@@ -1,6 +1,6 @@
 //! End-to-end acceptance using loopback scripted nodes and an isolated PostgreSQL schema.
-#[path = "support/contract.rs"]
-mod contract;
+#[path = "openapi/validation.rs"]
+mod openapi;
 
 use alloy::consensus::Transaction;
 use alloy::consensus::transaction::SignerRecoverable;
@@ -13,13 +13,20 @@ use std::{collections, sync};
 use tower::ServiceExt;
 use transaction_sender::config;
 
+/// Public fixture key for the primary sender on both simulated networks. Never fund it.
 const KEY_A: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+/// A second public fixture key separates account-specific effects from chain-wide failures.
 const KEY_B: &str = "0000000000000000000000000000000000000000000000000000000000000002";
+
+/// Derive the expected sender from the fixture key used to sign each envelope.
 fn address(key: &str) -> eyre::Result<primitives::Address> {
     Ok(primitives::Address::from_secp256k1_secret_key(
         &key.parse()?,
     ))
 }
+
+/// Give each fork a stable identity even when two heads share a height.
 fn block_id(chain: u64, height: u64, branch: u64) -> primitives::B256 {
     primitives::keccak256(
         [
@@ -30,44 +37,68 @@ fn block_id(chain: u64, height: u64, branch: u64) -> primitives::B256 {
         .concat(),
     )
 }
+
+/// Pause a matching RPC until the test completes a competing operation, without timing sleeps.
 #[derive(Clone)]
 struct RpcGate {
     method: &'static str,
+    /// Optionally restrict the pause to a single hash or tag in the first RPC parameter.
     argument: Option<Value>,
+    /// Signal that the handler reached the controlled interleaving point.
     entered: sync::Arc<tokio::sync::Notify>,
+    /// Resume the paused handler after the competing operation completes.
     release: sync::Arc<tokio::sync::Notify>,
 }
+
+/// Script one chain's heads, mempool, receipts and failures so tests control the order of evidence.
 #[derive(Clone)]
 struct Node {
+    /// Report a conflicting transaction list while keeping the finalized hash unchanged.
     omit_finalized_transactions: bool,
+    /// Return both a result and an error to exercise malformed estimate handling.
     ambiguous_estimate: bool,
     rpc_gate: Option<RpcGate>,
     estimate: u64,
+    /// Contradict a stored nonce at a fixed hash without disturbing pending reads.
     pinned_nonce_offset: u64,
+    /// Override the mined receipt to inject stale, partial or contradictory evidence.
     returned_receipt: Option<Value>,
+    /// Count parent lookups to detect repeated walks of shared history.
     ancestor_reads: usize,
+    /// Simulate a pruned ancestor without hiding its descendants.
     missing_parent: Option<u64>,
     gas_limits: collections::BTreeMap<u64, u64>,
+    /// Change the base fee at one height to test effective-price checks.
     block_fee_override: Option<(u64, u128)>,
     balance_wei: u64,
     chain: u64,
     height: u64,
     finalized: u64,
     branch: u64,
+    /// First height that uses the alternate branch identifier.
     branched_at: u64,
+    /// Accept one send into the pool before returning a gateway error.
     lost_reply: bool,
+    /// Return a successful null lookup even if the transaction has been mined.
     hide_receipts: bool,
+    /// Return an HTTP failure to distinguish an outage from an empty lookup.
     receipt_unavailable: bool,
     balance_unavailable: bool,
     nonce_unavailable: bool,
+    /// Count receipt probes separately from broadcast calls.
     receipt_reads: usize,
     revert: bool,
+    /// Record every submitted envelope, including retries, for byte-for-byte comparison.
     sends: Vec<primitives::Bytes>,
+    /// Keep at most one hash per sender and nonce to catch unauthorized replacements.
     pool: collections::BTreeMap<(primitives::Address, u64), primitives::B256>,
+    /// Preserve inclusion order as (height, sender, nonce, hash) for receipt indices.
     mined: Vec<(u64, primitives::Address, u64, primitives::B256)>,
+    /// Wake crash tests only after the fixture has recorded the signed bytes.
     dispatched: sync::Arc<tokio::sync::Notify>,
 }
 impl Node {
+    /// Start with a funded head and lose the first acknowledgement to exercise ambiguous dispatch.
     fn new(chain: u64) -> Self {
         Self {
             omit_finalized_transactions: false,
@@ -99,6 +130,8 @@ impl Node {
             dispatched: Default::default(),
         }
     }
+
+    /// Keep the shared prefix intact when a test switches branches at a chosen height.
     fn hash(&self, n: u64) -> primitives::B256 {
         block_id(
             self.chain,
@@ -110,6 +143,8 @@ impl Node {
             },
         )
     }
+
+    /// Build matching header, gas and transaction evidence for the selected branch.
     fn block(&self, n: u64) -> Value {
         let gas_limit = self.gas_limits.get(&n).copied().unwrap_or(2_000_000);
         let base_fee = self
@@ -121,11 +156,14 @@ impl Node {
         "gasUsed":format!("{:#x}", self.mined.iter().filter(|(h,..)| *h == n).count() * 21_000),
         "transactions":self.mined.iter().filter(|(h,..)|*h==n).map(|t|t.3).collect::<Vec<_>>()})
     }
-    // A changed gas limit belongs to a new block. Older finalized blocks must stay immutable.
+
+    /// Apply a gas-limit change on a new head so earlier finalized blocks stay immutable.
     fn advance_with_gas_limit(&mut self, gas: u64) {
         self.height += 1;
         assert!(self.gas_limits.insert(self.height, gas).is_none());
     }
+
+    /// Mine each sender's contiguous nonce prefix and retain higher nonces behind gaps.
     fn mine(&mut self) {
         self.height += 1;
         for ((addr, n), hash) in std::mem::take(&mut self.pool) {
@@ -137,6 +175,8 @@ impl Node {
             }
         }
     }
+
+    /// Compute the next usable nonce at a specific checkpoint, excluding later blocks.
     fn mined_nonce(&self, addr: primitives::Address, height: u64) -> u64 {
         self.mined
             .iter()
@@ -145,9 +185,14 @@ impl Node {
             .max()
             .unwrap_or(0)
     }
+
+    /// Resolve only hashes on the active branch so a reorg can invalidate a pinned read.
     fn lookup(&self, val: &Value) -> Option<u64> {
         (0..=self.height).find(|n| json!(self.hash(*n)) == *val)
     }
+
+    /// Serve only expected RPC methods, checking the signed chain and recovering the signer for
+    /// each send.
     fn execute(&mut self, req: &Value) -> eyre::Result<Value> {
         let p = &req["params"];
         Ok(match req["method"].as_str() {
@@ -229,7 +274,11 @@ impl Node {
         })
     }
 }
+
+/// Let the test change the same chain state that the loopback RPC handler observes.
 type Shared = sync::Arc<sync::Mutex<Node>>;
+
+/// Inject failures on either side of execution so an outage and a lost acknowledgement differ.
 async fn rpc(
     extract::State(node): extract::State<Shared>,
     axum::Json(req): axum::Json<Value>,
@@ -271,6 +320,8 @@ async fn rpc(
         axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result})),
     )
 }
+
+/// Bind one scripted chain to an ephemeral loopback port and return control of its lifetime.
 async fn serve(
     chain: u64,
 ) -> eyre::Result<(Shared, String, tokio::task::JoinHandle<std::io::Result<()>>)> {
@@ -286,6 +337,8 @@ async fn serve(
         tokio::spawn(axum::serve(listener, router).into_future()),
     ))
 }
+
+/// Exercise the router in process, decode its declared media type and verify admission links.
 async fn request(
     app: &axum::Router,
     method: http::Method,
@@ -321,9 +374,13 @@ async fn request(
     }
     Ok((parts.status.as_u16(), value))
 }
+
+/// Build a minimal transfer that tests can vary without changing unrelated fields.
 fn intent(network: &str, sender: primitives::Address) -> Value {
     json!({"network":network,"sender":sender,"to":primitives::Address::ZERO,"data":"0x","value":"1"})
 }
+
+/// Require durable admission and return the status path for retries and later observations.
 async fn post(app: &axum::Router, key: &str, data: Value) -> eyre::Result<String> {
     let (code, body) = request(app, http::Method::POST, "/transactions", key, data).await?;
     eyre::ensure!(code == 202, "POST returned {code} {body}");
@@ -332,11 +389,15 @@ async fn post(app: &axum::Router, key: &str, data: Value) -> eyre::Result<String
         body["id"].as_str().ok_or_eyre("missing ID")?
     ))
 }
+
+/// Read status through the public API so assertions reflect what the solver can see.
 async fn get(app: &axum::Router, path: &str) -> eyre::Result<Value> {
     let (code, body) = request(app, http::Method::GET, path, "", Value::Null).await?;
     eyre::ensure!(code == 200, "GET returned {code} {body}");
     Ok(body)
 }
+
+/// Reject non-loopback URLs and databases lacking the test suffix before creating any schemas.
 fn local_url() -> eyre::Result<String> {
     let url = std::env::var("TEST_DATABASE_URL").wrap_err(
         "set TEST_DATABASE_URL to a disposable loopback PostgreSQL database ending in _test",
@@ -349,6 +410,8 @@ fn local_url() -> eyre::Result<String> {
     );
     Ok(url)
 }
+
+/// Pin every pooled connection to its test schema so concurrent workflows cannot share state.
 async fn open(url: &str, schema: &str) -> eyre::Result<sqlx::PgPool> {
     let search = format!("SET search_path TO {schema}");
     Ok(sqlx::postgres::PgPoolOptions::new()
@@ -363,7 +426,7 @@ async fn open(url: &str, schema: &str) -> eyre::Result<sqlx::PgPool> {
         .await?)
 }
 
-/// Apply the same dbmate up sections used by the local supervisor.
+/// Apply the real dbmate up sections inside this schema so parallel tests start from the same tables.
 async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
     for migration in [
         include_str!("../../../db/migrations/20261221154952_create_sender.sql"),
@@ -397,10 +460,12 @@ struct LaneFixture {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 impl LaneFixture {
+    /// Use the standard fixture fee policy when only the broadcast budget matters.
     fn configured_lane(rpc: &str, max_calls: i32) -> eyre::Result<config::ConfiguredLanes> {
         Self::lane_with_fees(rpc, max_calls, "3000000000000000", "0")
     }
 
+    /// Vary authorization and surcharge independently across restarts without changing the signer.
     fn lane_with_fees(
         rpc: &str,
         max_calls: i32,
@@ -417,6 +482,7 @@ impl LaneFixture {
         })
     }
 
+    /// Run normal startup checks and expose the one restored lane for deterministic worker passes.
     async fn restore(
         pool: &sqlx::PgPool,
         profiles: config::ConfiguredLanes,
@@ -426,11 +492,13 @@ impl LaneFixture {
         Ok((app, lanes.pop().ok_or_eyre("fixture requires one lane")?))
     }
 
+    /// Rebuild the router from existing rows to check what a client sees immediately after restart.
     async fn reopen(&self) -> eyre::Result<axum::Router> {
         let profiles = Self::configured_lane(&self.rpc_url, self.max_calls)?;
         Ok(Self::restore(&self.pool, profiles).await?.0)
     }
 
+    /// Migrate a fresh schema and attach one scripted node so each test owns its failure modes.
     async fn new(max_calls: i32) -> eyre::Result<Self> {
         let url = local_url()?;
         let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
@@ -456,6 +524,7 @@ impl LaneFixture {
         })
     }
 
+    /// Stop the node and remove only this test's schema before closing its connections.
     async fn close(self) -> eyre::Result<()> {
         self.server.abort();
         sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
@@ -466,6 +535,7 @@ impl LaneFixture {
     }
 }
 
+/// Guard the miner itself so it cannot hide a nonce gap or block an unrelated sender.
 #[test]
 fn miner_keeps_gapped_nonces_queued_per_sender() -> eyre::Result<()> {
     let mut node = Node::new(31337);
@@ -483,9 +553,9 @@ fn miner_keeps_gapped_nonces_queued_per_sender() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Hold the first request between signature commit and dispatch claim without blocking a second
+/// POST.
 async fn defer_first_claim(f: &LaneFixture) -> eyre::Result<String> {
-    // Defer this owner's first claim without holding the lane lock across the second POST.
-    // Other reservations and dispatches still execute all their ordinary database statements.
     sqlx::raw_sql(
         "CREATE FUNCTION defer_first_claim() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RETURN NULL; END $$;
@@ -502,6 +572,8 @@ async fn defer_first_claim(f: &LaneFixture) -> eyre::Result<String> {
     Ok(first)
 }
 
+/// An unclaimed signature may expire. The next request must wait and reuse that nonce without a
+/// gap.
 #[tokio::test]
 async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -534,6 +606,8 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Show the exhausted lower nonce until finalized consumption clears the dependency, even with no
+/// receipt.
 #[tokio::test]
 async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -564,9 +638,9 @@ async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> 
     assert_eq!(initial["blocker_remaining_calls"], 0);
     assert!(initial["blocker_age_ms"].is_u64());
     assert_eq!(initial["active_sends"], true);
-    let spec = contract::document()?;
+    let spec = openapi::load_spec()?;
     let lookup = &spec["paths"]["/transactions/{id}"]["get"]["responses"];
-    contract::check(
+    openapi::validate_body(
         &spec,
         &lookup["200"]["content"]["application/json"],
         &initial,
@@ -611,6 +685,8 @@ async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> 
     f.close().await
 }
 
+/// GET must expose an elapsed deadline immediately and leave missing legacy admission times
+/// unknown.
 #[tokio::test]
 async fn predecessor_deadline_and_legacy_age_are_visible_before_the_next_pass() -> eyre::Result<()>
 {
@@ -635,6 +711,8 @@ async fn predecessor_deadline_and_legacy_age_are_visible_before_the_next_pass() 
     f.close().await
 }
 
+/// Recovery must fund a higher surcharge before dispatch and preserve that hold if the profile gets
+/// cheaper.
 #[tokio::test]
 async fn restart_funds_the_new_surcharge_before_claiming_the_same_signature() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -675,6 +753,8 @@ async fn restart_funds_the_new_surcharge_before_claiming_the_same_signature() ->
     f.close().await
 }
 
+/// A tighter cap or insufficient funds must leave signed bytes recoverable with the full call
+/// budget.
 #[tokio::test]
 async fn restart_waits_for_authorized_funding_without_spending_a_claim() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -711,6 +791,7 @@ async fn restart_waits_for_authorized_funding_without_spending_a_claim() -> eyre
     f.close().await
 }
 
+/// Racing workers must share a single hold, and expiry cannot free funds for a possible broadcast.
 #[tokio::test]
 async fn concurrent_recovery_reserves_once_and_expiry_keeps_a_possible_send() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -738,6 +819,7 @@ async fn concurrent_recovery_reserves_once_and_expiry_keeps_a_possible_send() ->
     f.close().await
 }
 
+/// Reserve increased surcharges on exhausted attempts before promising funds to the next request.
 #[tokio::test]
 async fn higher_surcharge_covers_exhausted_claims_before_new_allocations() -> eyre::Result<()> {
     let f = LaneFixture::new(1).await?;
@@ -756,6 +838,8 @@ async fn higher_surcharge_covers_exhausted_claims_before_new_allocations() -> ey
     f.close().await
 }
 
+/// A null receipt on an exhausted request must not suppress audits of an earlier final on the same
+/// lane.
 #[tokio::test]
 async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -821,9 +905,11 @@ async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre:
     f.close().await
 }
 
+/// Check the client contract across two chains, duplicate POSTs, lost replies, restart, reorg and
+/// finality.
 #[tokio::test]
 async fn durable_two_network_workflow() -> eyre::Result<()> {
-    let spec = contract::document()?;
+    let spec = openapi::load_spec()?;
     let submit = &spec["paths"]["/transactions"]["post"];
     let lookup = &spec["paths"]["/transactions/{id}"]["get"]["responses"];
     let status_media = &lookup["200"]["content"]["application/json"];
@@ -845,6 +931,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         "senders":[{"address":a,"key_env":"A","fee_ceiling_wei":if i==0{"3000000000000000"}else{"300000000000000"}},
                    {"address":b,"key_env":"B","fee_ceiling_wei":"300000000000000","max_outstanding_requests":4097}]
     })).collect::<Vec<_>>()).to_string();
+    // Rebuild identical profiles after dropping the first router and its in-memory state.
     let load = || {
         config::lanes(&profiles, |k| match k {
             "slow" => Some(slow_url.clone()),
@@ -865,7 +952,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     )
     .await?;
     assert_eq!(code, 404);
-    contract::check(
+    openapi::validate_body(
         &spec,
         &lookup["404"]["content"]["application/json"],
         &missing,
@@ -878,7 +965,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     )?;
     assert_eq!(lost, duplicate);
     let transfer = intent("slow", a);
-    contract::check(
+    openapi::validate_body(
         &spec,
         &submit["requestBody"]["content"]["application/json"],
         &transfer,
@@ -886,12 +973,12 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let (code, admission) =
         request(&app, http::Method::POST, "/transactions", "fill", transfer).await?;
     assert_eq!(code, 202);
-    contract::check(
+    openapi::validate_body(
         &spec,
         &submit["responses"]["202"]["content"]["application/json"],
         &admission,
     )?;
-    contract::check(&spec, status_media, &get(&app, &lost).await?)?;
+    openapi::validate_body(&spec, status_media, &get(&app, &lost).await?)?;
     slow.lock().expect("healthy fixture").chain = 31338;
     assert!(lanes[0].send_once().await.is_err());
     assert!(slow.lock().expect("healthy fixture").sends.is_empty());
@@ -901,7 +988,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let (code, conflict) =
         request(&app, http::Method::POST, "/transactions", "fill", edited).await?;
     assert_eq!(code, 409);
-    contract::check(
+    openapi::validate_body(
         &spec,
         &submit["responses"]["409"]["content"]["application/json"],
         &conflict,
@@ -951,7 +1038,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     for path in [&lost, &second, &other, &fast1, &fast2] {
         let included = get(&app, path).await?;
         assert_eq!(included["stage"], "included");
-        contract::check(&spec, status_media, &included)?;
+        openapi::validate_body(&spec, status_media, &included)?;
     }
     assert_eq!(get(&app, &lost).await?["nonce"], "0");
     assert_eq!(get(&app, &second).await?["nonce"], "1");
@@ -990,7 +1077,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     lanes[0].observe_once().await?;
     lanes[2].observe_once().await?;
     let final_result = get(&app, &lost).await?;
-    contract::check(&spec, status_media, &final_result)?;
+    openapi::validate_body(&spec, status_media, &final_result)?;
     assert_eq!(final_result["finality"], "finalized");
     assert!(
         !final_result
@@ -1000,7 +1087,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     assert_eq!(final_result["receipt"]["status"], "0x0");
     let success = get(&app, &fast1).await?;
     assert_eq!(success["receipt"]["status"], "0x1");
-    contract::check(&spec, status_media, &success)?;
+    openapi::validate_body(&spec, status_media, &success)?;
     assert_eq!(get(&app, &fast2).await?["finality"], "finalized");
     assert!(
         final_result["history"]
@@ -1030,7 +1117,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         fast.lock().expect("healthy fixture").height += 12;
     }
     let status = get(&app, &stuck).await?;
-    contract::check(&spec, status_media, &status)?;
+    openapi::validate_body(&spec, status_media, &status)?;
     assert_eq!(status["stage"], "tracking");
     assert_eq!(status["active_sends"], false);
     assert_eq!(status["broadcast_calls"], 4);
@@ -1099,7 +1186,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Seed a full send backlog on one lane and race for the last observation slot after inclusion.
+/// Race admissions for the last observation slot after inclusion frees space in the send queue.
 async fn check_backlog_admission(
     pool: &sqlx::PgPool,
     app: &axum::Router,
@@ -1109,6 +1196,7 @@ async fn check_backlog_admission(
     sqlx::query("INSERT INTO intents(id,idem_key,chain,sender,body,fee_ceiling,cutoff_ms,call_limit)
         SELECT gen_random_uuid(),'backlog-'||n,'31338',$1,$2,'1',0,1 FROM generate_series(1,4096) n")
         .bind(sender.to_string()).bind(&body).execute(pool).await?;
+    // Vary only the key so the race tests capacity separately from duplicate admission.
     let submit = |key| request(app, http::Method::POST, "/transactions", key, body.clone());
     assert_eq!(submit("backlog-first").await?.0, 429);
 
@@ -1132,7 +1220,7 @@ async fn check_backlog_admission(
     Ok(())
 }
 
-/// Wait for the process to confirm its listener has bound before making the first request.
+/// Start the real binary and wait for its listener event so crash tests never race startup.
 async fn start(
     db: &str,
     profile: &str,
@@ -1168,6 +1256,8 @@ async fn start(
     Ok((child, format!("http://{addr}/transactions")))
 }
 
+/// Kill the process around claim commit to distinguish an unsent signature from a lost
+/// acknowledgement.
 #[tokio::test]
 async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
     let url = local_url()?;
@@ -1188,6 +1278,7 @@ async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
         "senders":[{"address":a,"key_env":"FIXTURE_KEY","fee_ceiling_wei":"3000000000000000"}]}]).to_string();
     let client = reqwest::Client::new();
     let (mut child, url) = start(db.as_str(), &profile, &rpc_url).await?;
+    // Send the same transfer to either process so retries can reuse the original key.
     let send = |url: String, key: &str| {
         client
             .post(url)
@@ -1294,6 +1385,7 @@ async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A changed nonce at a fixed finalized hash invalidates the checkpoint and its published result.
 #[tokio::test]
 async fn same_final_hash_requires_the_same_nonce() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1318,6 +1410,8 @@ async fn same_final_hash_requires_the_same_nonce() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Retain provider extensions privately while distinguishing metadata changes from execution
+/// conflicts.
 #[tokio::test]
 async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1355,6 +1449,8 @@ async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Re
     f.close().await
 }
 
+/// Cache a finalized exclusion so old forks cost no further ancestry reads and a new inclusion can
+/// still win.
 #[tokio::test]
 async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyre::Result<()> {
     let f = LaneFixture::new(1).await?;
@@ -1420,6 +1516,8 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
     f.close().await
 }
 
+/// Keep a provisional orphan eligible for restoration when its original branch becomes canonical
+/// again.
 #[tokio::test]
 async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1450,6 +1548,8 @@ async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result
     f.close().await
 }
 
+/// Use durable exclusion when parents are pruned, but still check stale receipts for conflicting
+/// facts.
 #[tokio::test]
 async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evidence()
 -> eyre::Result<()> {
@@ -1494,6 +1594,7 @@ async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evid
     f.close().await
 }
 
+/// An orphan restores retry eligibility only for identical bytes within the original call budget.
 #[tokio::test]
 async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1543,6 +1644,7 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
     f.close().await
 }
 
+/// A single stalled provider call must not delay publication of another request's ready receipt.
 #[tokio::test]
 async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1586,6 +1688,7 @@ async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Resul
     f.close().await
 }
 
+/// Observe 65 attempts to catch a skipped item just beyond the first 64-entry page.
 #[tokio::test]
 async fn receipt_observation_finishes_across_page_boundaries() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1608,6 +1711,7 @@ async fn receipt_observation_finishes_across_page_boundaries() -> eyre::Result<(
     f.close().await
 }
 
+/// Two receipts on one branch should share parent lookups within an observation pass.
 #[tokio::test]
 async fn receipt_batch_walks_each_shared_parent_once() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1630,6 +1734,7 @@ async fn receipt_batch_walks_each_shared_parent_once() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Dispute an effective price above the signed fee cap before exposing the receipt.
 #[tokio::test]
 async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1657,6 +1762,7 @@ async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Refuse an oversized gas estimate without leaving a nonce gap for the next valid request.
 #[tokio::test]
 async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1698,6 +1804,8 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
     f.close().await
 }
 
+/// An exhausted attempt still depends on its reservation checkpoint, even if its acknowledgement
+/// was lost.
 #[tokio::test]
 async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Result<()> {
     let f = LaneFixture::new(1).await?;
@@ -1743,6 +1851,7 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
     f.close().await
 }
 
+/// Publish verified descendants provisionally while a missing older parent prevents finality.
 #[tokio::test]
 async fn unavailable_parent_preserves_verified_descendants() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1769,6 +1878,7 @@ async fn unavailable_parent_preserves_verified_descendants() -> eyre::Result<()>
     f.close().await
 }
 
+/// Validate restored finals before GET can serve a corrupt receipt alongside a valid one.
 #[tokio::test]
 async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1802,6 +1912,8 @@ async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> 
     f.close().await
 }
 
+/// Compare saved publication data with earlier observations to detect conflicting execution
+/// evidence.
 #[tokio::test]
 async fn restart_disputes_receipts_that_conflict_with_saved_observations() -> eyre::Result<()> {
     for change in [
@@ -1827,6 +1939,8 @@ async fn restart_disputes_receipts_that_conflict_with_saved_observations() -> ey
     Ok(())
 }
 
+/// Merge compatible optional fields at restart without changing the revision on each subsequent
+/// restart.
 #[tokio::test]
 async fn restart_restores_compatible_optional_receipt_evidence_once() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1846,6 +1960,7 @@ async fn restart_restores_compatible_optional_receipt_evidence_once() -> eyre::R
     f.close().await
 }
 
+/// Save the retry slot until the signed gas limit fits a block again.
 #[tokio::test]
 async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1875,6 +1990,7 @@ async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::
     f.close().await
 }
 
+/// Wait out a base fee above the cap and allow identical bytes once the cap is sufficient.
 #[tokio::test]
 async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1907,6 +2023,7 @@ async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<
     f.close().await
 }
 
+/// Dispute an effective price that fits the fee cap but contradicts the inclusion block's base fee.
 #[tokio::test]
 async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1932,6 +2049,7 @@ async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Withhold a legacy final until the block fee can be checked against its retained receipt.
 #[tokio::test]
 async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1964,6 +2082,7 @@ async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyr
     f.close().await
 }
 
+/// Accept a reduced priority fee when the block's base fee leaves less room than the signed tip.
 #[tokio::test]
 async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -1992,12 +2111,14 @@ async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Admit a transfer and run one send pass so the test controls when mining and observation begin.
 async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
     f.lane.send_once().await?;
     Ok(path)
 }
 
+/// A send pass should probe receipts only for attempts eligible for another dispatch.
 #[tokio::test]
 async fn only_eligible_retries_poll_receipts_in_the_send_worker() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2027,6 +2148,7 @@ async fn only_eligible_retries_poll_receipts_in_the_send_worker() -> eyre::Resul
     f.close().await
 }
 
+/// Build one otherwise identical event with or without a provider-supplied log index.
 fn event_log(index: Option<u64>) -> Value {
     let mut log = json!({"address":primitives::Address::ZERO,"topics":[],"data":"0x"});
     if let Some(index) = index {
@@ -2035,6 +2157,7 @@ fn event_log(index: Option<u64>) -> Value {
     log
 }
 
+/// Prevent a receipt with a bloom inconsistent with its events from reaching the solver.
 #[tokio::test]
 async fn inconsistent_log_bloom_disputes_receipt_before_publication() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2066,6 +2189,7 @@ async fn inconsistent_log_bloom_disputes_receipt_before_publication() -> eyre::R
     f.close().await
 }
 
+/// Reject ambiguous event order before the solver can act on duplicate or reversed positions.
 #[tokio::test]
 async fn duplicate_and_descending_log_indices_cannot_be_published() -> eyre::Result<()> {
     for last in [0x10, 0x0f] {
@@ -2096,6 +2220,8 @@ async fn duplicate_and_descending_log_indices_cannot_be_published() -> eyre::Res
     Ok(())
 }
 
+/// Merge previously missing log indices and preserve any resulting ordering conflict through
+/// restart.
 #[tokio::test]
 async fn log_enrichment_checks_indices_across_observations_and_restart() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2131,6 +2257,7 @@ async fn log_enrichment_checks_indices_across_observations_and_restart() -> eyre
     f.close().await
 }
 
+/// Establish a published final as the baseline for restart and history-conflict tests.
 async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     let path = submit_and_send(f, "first-final").await?;
     {
@@ -2143,6 +2270,7 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     Ok(path)
 }
 
+/// A consumed nonce stops retries, but a missing receipt still ties up the reserved native funds.
 #[tokio::test]
 async fn consumed_nonce_with_missing_receipt_keeps_native_hold() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2173,6 +2301,8 @@ async fn consumed_nonce_with_missing_receipt_keeps_native_hold() -> eyre::Result
     f.close().await
 }
 
+/// Reconstruct legacy ownership before trusting a checkpoint that could conceal an unauthorized
+/// nonce.
 #[tokio::test]
 async fn upgraded_lane_proves_older_nonce_ownership_before_using_checkpoint() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2193,6 +2323,7 @@ async fn upgraded_lane_proves_older_nonce_ownership_before_using_checkpoint() ->
     f.close().await
 }
 
+/// A competing checkpoint commit must not erase the evidence that a worker saw a fork.
 #[tokio::test]
 async fn concurrent_checkpoint_keeps_the_report_that_proved_a_fork() -> eyre::Result<()> {
     for height in [1, 2] {
@@ -2245,6 +2376,7 @@ async fn concurrent_checkpoint_keeps_the_report_that_proved_a_fork() -> eyre::Re
     Ok(())
 }
 
+/// A finalized fork affects all accounts on that chain and must remain visible after restart.
 #[tokio::test]
 async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre::Result<()> {
     for reported_height in [2, 3] {
@@ -2252,6 +2384,7 @@ async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre:
         let accounts = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
             "senders":[{"address":address(KEY_A)?,"key_env":"A","fee_ceiling_wei":"3000000000000000"},
                        {"address":address(KEY_B)?,"key_env":"B","fee_ceiling_wei":"3000000000000000"}]}]);
+        // Restore both senders together to check that quarantine survives a restart.
         let load = || {
             config::lanes(&accounts.to_string(), |key| match key {
                 "RPC" => Some(f.rpc_url.clone()),
@@ -2292,6 +2425,7 @@ async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre:
     Ok(())
 }
 
+/// Notify sibling pollers of a lane freeze exactly once even if their own rows have not changed.
 #[tokio::test]
 async fn sibling_freeze_advances_the_polling_revision_once() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2320,6 +2454,7 @@ async fn sibling_freeze_advances_the_polling_revision_once() -> eyre::Result<()>
     f.close().await
 }
 
+/// Continue collecting evidence for already sent work after another request freezes the lane.
 #[tokio::test]
 async fn frozen_lane_keeps_observing_other_sent_requests() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2346,12 +2481,15 @@ async fn frozen_lane_keeps_observing_other_sent_requests() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Prevent a configuration change from silently abandoning pending sends or audits of published
+/// finals.
 #[tokio::test]
 async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let (_, rpc, server) = serve(31338).await?;
     let profile = json!([{"name":"fast","chain_id":31338,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
         "senders":[{"address":address(KEY_B)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000"}]}]);
+    // Omit the original lane to test which outstanding obligations block startup.
     let other = || {
         config::lanes(&profile.to_string(), |k| match k {
             "KEY" => Some(KEY_B.to_owned()),
@@ -2388,6 +2526,7 @@ async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::R
     f.close().await
 }
 
+/// A proven finalized fork must trigger a dispute even when the nonce endpoint is unavailable.
 #[tokio::test]
 async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Result<()> {
     for advance_checkpoint in [false, true] {
@@ -2439,6 +2578,8 @@ async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Re
     Ok(())
 }
 
+/// Keep provisional evidence visible without letting a stale fork certify or retract canonical
+/// inclusion.
 #[tokio::test]
 async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2483,6 +2624,7 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
     f.close().await
 }
 
+/// Compare the saved block contents even when the provider's finalized tag falls behind the anchor.
 #[tokio::test]
 async fn saved_anchor_checks_block_contents_when_finalized_tag_regresses() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2507,6 +2649,7 @@ async fn saved_anchor_checks_block_contents_when_finalized_tag_regresses() -> ey
     f.close().await
 }
 
+/// Retain a new inclusion across a failed branch check and reassess it once the provider recovers.
 #[tokio::test]
 async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2552,6 +2695,7 @@ async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result
     Ok(())
 }
 
+/// A higher balance at an unchanged finalized hash cannot fund another reservation.
 #[tokio::test]
 async fn finalized_balance_cannot_increase_at_the_same_hash() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2583,6 +2727,7 @@ async fn finalized_balance_cannot_increase_at_the_same_hash() -> eyre::Result<()
     Ok(())
 }
 
+/// A fork during a legacy fee recheck must dispute the previously published final.
 #[tokio::test]
 async fn legacy_final_conflict_remains_disputed() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2617,6 +2762,7 @@ async fn legacy_final_conflict_remains_disputed() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A compatible optional transaction type can enrich a receipt without freezing the lane.
 #[tokio::test]
 async fn adding_matching_optional_type_keeps_the_lane_open() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2640,6 +2786,7 @@ async fn adding_matching_optional_type_keeps_the_lane_open() -> eyre::Result<()>
     Ok(())
 }
 
+/// Stop rebroadcasting a finalized nonce even when the provider has yet to supply its receipt.
 #[tokio::test]
 async fn consumed_finalized_nonce_does_not_consume_retry_budget() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2668,6 +2815,7 @@ async fn consumed_finalized_nonce_does_not_consume_retry_budget() -> eyre::Resul
     Ok(())
 }
 
+/// Detect unowned nonce advances during an idle audit before accepting a new checkpoint.
 #[tokio::test]
 async fn finalized_audit_reconciles_advancing_nonce_without_new_sends() -> eyre::Result<()> {
     let f = LaneFixture::new(1).await?;
@@ -2700,6 +2848,7 @@ async fn finalized_audit_reconciles_advancing_nonce_without_new_sends() -> eyre:
     Ok(())
 }
 
+/// Advance a retained receipt using block evidence when only the receipt endpoint fails.
 #[tokio::test]
 async fn saved_receipt_progresses_during_receipt_only_outage() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2724,6 +2873,7 @@ async fn saved_receipt_progresses_during_receipt_only_outage() -> eyre::Result<(
     Ok(())
 }
 
+/// Reject impossible cumulative gas even if the transaction's individual gas use looks valid.
 #[tokio::test]
 async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2753,6 +2903,7 @@ async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Check later receipts against actual block gas used as well as the block gas limit.
 #[tokio::test]
 async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre::Result<()> {
     for cumulative in ["0xa411", "0xa40f"] {
@@ -2782,6 +2933,8 @@ async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre:
     Ok(())
 }
 
+/// Recheck missing gas evidence against the published final block even if the finalized tag
+/// regresses.
 #[tokio::test]
 async fn missing_legacy_gas_proof_waits_for_the_published_final_block() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2824,6 +2977,7 @@ async fn missing_legacy_gas_proof_waits_for_the_published_final_block() -> eyre:
     f.close().await
 }
 
+/// Two placements of the same attempt on one branch contradict nonce uniqueness.
 #[tokio::test]
 async fn two_inclusions_on_one_branch_dispute_the_same_attempt() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2847,6 +3001,7 @@ async fn two_inclusions_on_one_branch_dispute_the_same_attempt() -> eyre::Result
     f.close().await
 }
 
+/// Reuse ancestry only while the head hash remains unchanged, including at the same height.
 #[tokio::test]
 async fn parent_rpc_count_for_two_send_passes_at_same_head() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2866,6 +3021,8 @@ async fn parent_rpc_count_for_two_send_passes_at_same_head() -> eyre::Result<()>
     f.close().await?;
     Ok(())
 }
+
+/// Reset retry spacing only on a proven fork and preserve the original deadline and budget.
 #[tokio::test]
 async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2909,6 +3066,7 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
     f.close().await
 }
 
+/// Discard a stale gas estimate or refusal if the stored request changed while RPC was pending.
 #[tokio::test]
 async fn preflight_cannot_sign_or_refuse_a_different_stored_intent() -> eyre::Result<()> {
     for gas in [21_000, 14_000_000] {
@@ -2962,6 +3120,7 @@ async fn preflight_cannot_sign_or_refuse_a_different_stored_intent() -> eyre::Re
     Ok(())
 }
 
+/// A malformed estimate with both result and error must leave the request retryable and unsigned.
 #[tokio::test]
 async fn ambiguous_estimate_cannot_authorize_or_permanently_refuse_a_send() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
@@ -2980,6 +3139,8 @@ async fn ambiguous_estimate_cannot_authorize_or_permanently_refuse_a_send() -> e
     f.close().await
 }
 
+/// Detect conflicting outcomes in incomplete replies while keeping private provider details out of
+/// GET.
 #[tokio::test]
 async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<()> {
     for incomplete in [false, true] {
@@ -3025,6 +3186,8 @@ async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<(
     Ok(())
 }
 
+/// Treat a different transaction list at a pinned hash as a conflict even after reopening the
+/// database.
 #[tokio::test]
 async fn same_hash_different_transactions_prevents_finality_even_after_restart() -> eyre::Result<()>
 {
@@ -3069,6 +3232,7 @@ async fn same_hash_different_transactions_prevents_finality_even_after_restart()
     Ok(())
 }
 
+/// Keep finalized block contents available to cached send checks and audits after an idle restart.
 #[tokio::test]
 async fn finalized_block_contents_survive_cached_send_path_and_idle_restart() -> eyre::Result<()> {
     for restart in [false, true] {
@@ -3095,6 +3259,8 @@ async fn finalized_block_contents_survive_cached_send_path_and_idle_restart() ->
     Ok(())
 }
 
+/// Use retained block evidence to distinguish a stale finalized head from a proven fork after
+/// restart.
 #[tokio::test]
 async fn regressed_finalized_head_checks_the_original_block_after_restart() -> eyre::Result<()> {
     for finalized_at_inclusion in [true, false] {
@@ -3132,6 +3298,7 @@ async fn regressed_finalized_head_checks_the_original_block_after_restart() -> e
     Ok(())
 }
 
+/// Detect changed transaction order or gas data despite unchanged counts and account nonces.
 #[tokio::test]
 async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> eyre::Result<()> {
     for change_gas in [false, true] {
@@ -3166,6 +3333,7 @@ async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> ey
     Ok(())
 }
 
+/// Require both a final assessment and its stored anchor before restoring a published final.
 #[tokio::test]
 async fn restart_requires_a_finalized_assessment_and_its_pinned_anchor() -> eyre::Result<()> {
     for case in [
@@ -3224,6 +3392,7 @@ async fn restart_requires_a_finalized_assessment_and_its_pinned_anchor() -> eyre
     Ok(())
 }
 
+/// A newer checkpoint must not invalidate an older final whose own anchor is still pinned.
 #[tokio::test]
 async fn restart_keeps_final_when_the_pinned_anchor_precedes_the_checkpoint() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;

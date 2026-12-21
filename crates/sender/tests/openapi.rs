@@ -1,13 +1,14 @@
 //! Verify the solver-facing examples without database or RPC access.
-#[path = "support/contract.rs"]
-mod contract;
+#[path = "openapi/validation.rs"]
+mod openapi;
 
 use eyre::OptionExt;
 use serde_json::Value;
 
+/// Catch stale request and response examples before clients copy them into integrations.
 #[test]
 fn documented_examples_match_their_media_schemas() -> eyre::Result<()> {
-    let spec = contract::document()?;
+    let spec = openapi::load_spec()?;
     let paths = spec["paths"].as_object().ok_or_eyre("missing paths")?;
     for path in paths.values() {
         for operation in path.as_object().ok_or_eyre("invalid path item")?.values() {
@@ -31,7 +32,7 @@ fn documented_examples_match_their_media_schemas() -> eyre::Result<()> {
                     .values()
                 {
                     if let Some(example) = media.get("example") {
-                        contract::check(&spec, media, example)?;
+                        openapi::validate_body(&spec, media, example)?;
                     }
                     if let Some(examples) = media.get("examples") {
                         for example in examples
@@ -39,7 +40,7 @@ fn documented_examples_match_their_media_schemas() -> eyre::Result<()> {
                             .ok_or_eyre("invalid examples")?
                             .values()
                         {
-                            contract::check(
+                            openapi::validate_body(
                                 &spec,
                                 media,
                                 example.get("value").ok_or_eyre("missing example value")?,

@@ -1,12 +1,14 @@
 //! Exercise startup argument handling without credentials, sockets or PostgreSQL.
 use std::process;
 
+/// Isolate argument parsing from the developer's credentials and local configuration.
 fn sender() -> process::Command {
     let mut command = process::Command::new(env!("CARGO_BIN_EXE_transaction-sender"));
     command.env_clear();
     command
 }
 
+/// Help must be usable before setup and must never print the configured database URL.
 #[test]
 fn usage_and_version_work_without_service_configuration() -> eyre::Result<()> {
     let help = sender()
@@ -40,6 +42,7 @@ fn usage_and_version_work_without_service_configuration() -> eyre::Result<()> {
     Ok(())
 }
 
+/// An explicit listener overrides the environment but must still keep the API on loopback.
 #[test]
 fn listener_precedence_and_loopback_guard_apply_before_service_startup() -> eyre::Result<()> {
     let mut from_env = sender();
@@ -63,6 +66,7 @@ fn listener_precedence_and_loopback_guard_apply_before_service_startup() -> eyre
     Ok(())
 }
 
+/// A CLI database URL must satisfy clap even when network configuration is still missing.
 #[test]
 fn database_url_can_be_supplied_without_an_environment_variable() -> eyre::Result<()> {
     let missing = sender().output()?;

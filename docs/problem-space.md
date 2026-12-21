@@ -112,7 +112,7 @@ Preflight network calls happen outside the lock. In a short transaction, lock th
 
 Each poll can reassess a retained observation. A competing block at the same height can show that the receipt was already orphaned on its first check. It may return until a finalized competing block excludes it. Missing ancestry cannot establish a reorg. When the finalized tag regresses, a different latest fork alone proves no finalized conflict. Contradictory contents for the saved hash do prove a conflict.
 
-Run `cargo +nightly test --doc --workspace` for the positive and compile-fail examples. The [internal test harness](../crates/sender/tests/ui/internal.rs) compiles against the same Rust modules as the workers, so it checks crate-internal access too. The [local workflow tests](../crates/sender/tests/workflow.rs) exercise database races and RPC contradictions separately.
+Run `cargo +nightly test --doc --workspace` for the positive and compile-fail examples. The [internal test harness](../crates/sender/tests/compile_checks/crate_modules.rs) compiles against the same Rust modules as the workers, so it checks crate-internal access too. The [local workflow tests](../crates/sender/tests/workflow.rs) exercise database races and RPC contradictions separately.
 
 ## First acceptance scenarios
 

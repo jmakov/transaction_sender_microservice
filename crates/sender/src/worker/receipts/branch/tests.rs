@@ -3,6 +3,7 @@ use alloy::primitives;
 use serde_json::json;
 use std::collections;
 
+/// Place the receipt at index one so a lookup that only checks the first hash will fail.
 fn observed() -> eyre::Result<worker::ObservedReceipt> {
     Ok(worker::ObservedReceipt {
         id: uuid::Uuid::nil(),
@@ -17,6 +18,7 @@ fn observed() -> eyre::Result<worker::ObservedReceipt> {
     })
 }
 
+/// Build the matching two-transaction block so a test can vary one membership fact at a time.
 fn block() -> rpc::Block {
     rpc::Block {
         hash: primitives::B256::repeat_byte(2),
@@ -29,6 +31,7 @@ fn block() -> rpc::Block {
     }
 }
 
+/// A missing branch leaves placement unknown. A later branch can restore an orphaned receipt.
 #[test]
 fn first_observation_can_be_orphaned_and_reappear() -> eyre::Result<()> {
     let candidate = observed()?;
@@ -52,6 +55,7 @@ fn first_observation_can_be_orphaned_and_reappear() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A matching block hash alone cannot vouch for a receipt at the wrong height or position.
 #[test]
 fn inclusion_requires_exact_height_hash_and_indexed_membership() -> eyre::Result<()> {
     let mut candidate = observed()?;

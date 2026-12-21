@@ -90,14 +90,16 @@ impl Quote {
     }
 }
 
+/// Guard the wire format and integer arithmetic used to authorize native spending.
 #[cfg(test)]
 mod tests {
-
+    /// Keep every other request field valid so each malformed input fails for the intended reason.
     fn body(value: serde_json::Value) -> serde_json::Value {
         let address = alloy::primitives::Address::ZERO;
         serde_json::json!({"network":"test","sender":address,"to":address,"value":value,"data":"0x"})
     }
 
+    /// Reject ambiguous amounts, malformed calldata and quotes that would overflow.
     #[test]
     fn rejects_invalid_spend_inputs() {
         for value in [
@@ -124,6 +126,7 @@ mod tests {
 
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config { rng_seed: proptest::test_runner::RngSeed::Fixed(24301), ..Default::default() })]
+        /// Preserve all 256 bits and normalize leading zeros for idempotent request comparison.
         #[test]
         fn decimal_wei_canonicalizes(bytes: [u8;32]) {
             let value=alloy::primitives::U256::from_be_bytes(bytes);
@@ -132,6 +135,7 @@ mod tests {
             proptest::prop_assert_eq!(parsed.value,value);
             proptest::prop_assert_eq!(&serde_json::to_value(parsed)?["value"],&serde_json::json!(value.to_string()));
         }
+        /// Pad gas by exactly 20% rounded up and include the tip once in the fee cap.
         #[test]
         fn quote_rounds_up(gas in 1..u64::MAX/2, base in 0..u128::MAX/4, tip in 0..u128::MAX/4){
             let quote=super::Quote::new(gas,base,tip).expect("bounded inputs fit the quote");

@@ -5,6 +5,7 @@ use alloy::primitives;
 use serde_json::json;
 use std::collections;
 
+/// Isolate receipt placement from RPC availability and database state.
 #[cfg(test)]
 mod tests;
 
@@ -32,8 +33,10 @@ enum FinalizedHead {
 
 /// Pin the heads and cache shared ancestry across batches. Neither head alone proves inclusion.
 ///
+/// An unverified branch must not assess a receipt.
+///
 /// ```compile_fail,E0599
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn skip_verification(branch: worker::branch::UnverifiedBranch<'_>) {
 ///     branch.assess().await;
 /// }
@@ -261,16 +264,20 @@ enum State<'a> {
 
 /// A single-use storage input. The verified branch chooses both the block and the anchor.
 ///
+/// A caller cannot replace the verified head while keeping the rest of the assessment.
+///
 /// ```compile_fail,E0451
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// fn swap_head(proof: worker::branch::Assessment<'_>) {
 ///     let forged = worker::branch::Assessment { latest: Default::default(), ..proof };
 /// }
 /// # fn main() {}
 /// ```
 ///
+/// Recording an assessment consumes it so stale evidence cannot be submitted twice.
+///
 /// ```compile_fail,E0382
-/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compile_checks/crate_modules.rs"));
 /// async fn repeat(proof: worker::branch::Assessment<'_>) {
 ///     store::assess(proof).await;
 ///     store::assess(proof).await;
