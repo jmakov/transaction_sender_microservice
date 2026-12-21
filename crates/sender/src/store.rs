@@ -18,6 +18,63 @@ pub async fn lock_lane(tx: &mut Tx<'_>, l: &config::Lane) -> eyre::Result<sqlx::
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_one(&mut **tx).await?)
 }
 
+/// Serialize advances and receipt pins with quarantine on the same chain.
+pub async fn lock_finality(tx: &mut Tx<'_>, chain: &str) -> eyre::Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT conflict IS NULL FROM chain_finality WHERE chain=$1 FOR UPDATE")
+            .bind(chain)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
+pub async fn highest_pin<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    chain: &str,
+) -> eyre::Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object('height',height,'hash',hash) FROM finalized_blocks
+        WHERE chain=$1 ORDER BY height DESC,hash LIMIT 1",
+    )
+    .bind(chain)
+    .fetch_optional(db)
+    .await?)
+}
+
+pub async fn pinned_hash(
+    tx: &mut Tx<'_>,
+    chain: &str,
+    height: u64,
+) -> eyre::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT hash FROM finalized_blocks WHERE chain=$1 AND height=$2::text::numeric LIMIT 1",
+    )
+    .bind(chain)
+    .bind(height.to_string())
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+pub async fn dispute_finalized_history(
+    tx: &mut Tx<'_>,
+    chain: &str,
+    sender: Option<String>,
+    previous: &serde_json::Value,
+    reported: &serde_json::Value,
+) -> eyre::Result<()> {
+    let changed: bool = sqlx::query_scalar("SELECT dispute_finalized_history($1,$2,$3,$4)")
+        .bind(chain)
+        .bind(&sender)
+        .bind(previous)
+        .bind(reported)
+        .fetch_one(&mut **tx)
+        .await?;
+    if changed {
+        tracing::error!(chain, ?sender, event = "finalized_history_conflict");
+    }
+    Ok(())
+}
+
 /// An opaque attempt reference recovered from a committed row. A dispatch rechecks ownership.
 pub(crate) struct CommittedAttempt(uuid::Uuid);
 pub async fn recover(
@@ -517,6 +574,10 @@ pub async fn assess(
     proof: BranchEvidence,
 ) -> eyre::Result<()> {
     let mut tx = pool.begin().await?;
+    let chain = l.chain.to_string();
+    if matches!(proof, BranchEvidence::Finalized(_)) && !lock_finality(&mut tx, &chain).await? {
+        return Ok(());
+    }
     let lane = lock_lane(&mut tx, l).await?;
     let Some(checkpoint) = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")? else {
         return Ok(());
@@ -588,6 +649,22 @@ pub async fn assess(
             "finalized_nonce_conflict",
         )
         .await?;
+        return Ok(());
+    }
+    if finalized
+        && canonical
+        && let Some(hash) = pinned_hash(&mut tx, &chain, block.height()).await?
+        && hash != block.hash.to_string()
+    {
+        dispute_finalized_history(
+            &mut tx,
+            &chain,
+            None,
+            &json!({"height":block.height(),"hash":hash}),
+            &json!({"height":block.height(),"hash":block.hash}),
+        )
+        .await?;
+        tx.commit().await?;
         return Ok(());
     }
     let current: Option<serde_json::Value> = row.try_get("receipt")?;

@@ -76,4 +76,18 @@ fi
 migrate migrate
 [[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '0|1' ]]
 migrate status --exit-code
+rollback_to 20261221212341
+fixture_sql "INSERT INTO sender_lanes(chain,sender,checkpoint) VALUES
+    ('fixture','second','{\"height\":8,\"hash\":\"different\"}'),('healthy','other',NULL);
+    UPDATE intents SET stage='final' WHERE idem_key='fixture'"
+migrate migrate
+fixture_sql "INSERT INTO sender_lanes(chain,sender) VALUES ('fixture','new')"
+[[ $(fixture_sql "SELECT count(*) FROM sender_lanes WHERE chain='fixture' AND frozen") == 3 ]]
+[[ $(fixture_sql "SELECT frozen FROM sender_lanes WHERE chain='healthy'") == f ]]
+[[ $(fixture_sql "SELECT stage FROM intents WHERE idem_key='fixture'") == disputed ]]
+if output=$(migrate rollback 2>&1); then
+  echo 'chain quarantine rollback unexpectedly succeeded' >&2
+  exit 1
+fi
+[[ $output == *'rollback would discard chain quarantine'* ]]
 cargo +stable nextest run --workspace --lib --test cli --test workflow

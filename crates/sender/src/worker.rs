@@ -29,86 +29,83 @@ async fn checkpoint(
     nonce: Option<u64>,
     balance: Option<primitives::U256>,
 ) -> eyre::Result<Option<serde_json::Value>> {
+    let chain = l.chain.to_string();
     let previous = saved_checkpoint(pool, l).await?;
+    let highest = store::highest_pin(pool, &chain).await?;
     let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
-    let mut conflict = None;
-    let mut behind = false;
-    if let Some(old) = &previous {
-        let height: u64 = serde_json::from_value(old["height"].clone())?;
-        if let Some(ancestor) = l.rpc.ancestor(f.clone(), height).await? {
-            let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
-            if json!(ancestor.hash) != old["hash"]
-                || nonce.is_some_and(|n| n < previous_nonce)
-                || (f.height() == height
-                    && (nonce.is_some_and(|n| n != previous_nonce)
-                        || (balance.is_some()
-                            && old
-                                .get("balance_wei")
-                                .is_some_and(|v| v != &reported["balance_wei"]))))
-            {
-                conflict = Some(old.clone());
-            }
-        } else {
-            behind = true;
+    let mut heights = collections::BTreeMap::new();
+    for anchor in highest.iter().chain(&previous) {
+        let height: u64 = serde_json::from_value(anchor["height"].clone())?;
+        if height <= f.height() {
+            heights.insert(height, None);
         }
     }
+    let walk = l.rpc.fill_ancestors(f.clone(), &mut heights).await;
     let mut tx = pool.begin().await?;
+    if !store::lock_finality(&mut tx, &chain).await?
+        || store::highest_pin(&mut *tx, &chain).await? != highest
+    {
+        return Ok(None);
+    }
     let row = store::lock_lane(&mut tx, l).await?;
     if row.try_get::<Option<serde_json::Value>, _>("checkpoint")? != previous {
         return Ok(None);
     }
-    if behind {
-        let hash: Option<String> = sqlx::query_scalar(
-            "SELECT hash FROM finalized_blocks WHERE chain=$1 AND sender=$2
-             AND height=$3::text::numeric AND hash<>$4 ORDER BY hash LIMIT 1",
-        )
-        .bind(l.chain.to_string())
-        .bind(l.address.to_string())
-        .bind(f.height().to_string())
-        .bind(f.hash.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(hash) = hash else { return Ok(None) };
-        conflict = Some(json!({"height":f.height(),"hash":hash}));
+    let pin = store::pinned_hash(&mut tx, &chain, f.height()).await?;
+    let mut fork = pin
+        .as_ref()
+        .filter(|hash| **hash != f.hash.to_string())
+        .map(|hash| json!({"height":f.height(),"hash":hash}));
+    for anchor in highest.iter().chain(&previous) {
+        let height: u64 = serde_json::from_value(anchor["height"].clone())?;
+        if let Some(Some(block)) = heights.get(&height)
+            && json!(block.hash) != anchor["hash"]
+        {
+            fork = Some(anchor.clone());
+        }
     }
-    if let Some(conflict) = conflict {
-        let frozen: bool = row.try_get("frozen")?;
-        let affected = sqlx::query(
-            "WITH owners AS (
-                SELECT i.id, i.stage='final' OR EXISTS (
-                    SELECT FROM observations o WHERE o.request_id=i.id AND o.evidence->>'finality'='finalized'
-                ) AS published_final FROM intents i WHERE chain=$1 AND sender=$2 AND owned
-            ), affected AS (
-                -- A first freeze already advances every public revision through the lane.
-                UPDATE intents i SET revision=revision+CASE WHEN $5 THEN 1 ELSE 0 END,
-                    stage=CASE WHEN published_final THEN 'disputed' ELSE stage END,
-                    reason=CASE WHEN published_final THEN 'finalized_history_conflict' ELSE reason END,
-                    canonicality=CASE WHEN published_final THEN 'unknown' ELSE canonicality END,
-                    finality=CASE WHEN published_final THEN 'unconfirmed' ELSE finality END
-                FROM owners WHERE i.id=owners.id AND (NOT $5 OR (published_final AND i.stage<>'disputed'))
-                RETURNING i.id)
-             INSERT INTO observations(request_id,evidence) SELECT id,jsonb_build_object(
-            'dispute','finalized_history_conflict','previous',$3::jsonb,'reported',$4::jsonb,
-            'reported_hash',$4::jsonb->>'hash','reported_nonce',$4::jsonb->>'nonce')
-            FROM affected",
-        )
-        .bind(l.chain.to_string())
-        .bind(l.address.to_string())
-        .bind(conflict)
-        .bind(&reported)
-        .bind(frozen)
-        .execute(&mut *tx)
-        .await?.rows_affected();
-        if frozen && affected == 0 {
+    if let Some(anchor) = fork {
+        store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &reported).await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    walk?;
+    if highest
+        .as_ref()
+        .and_then(|v| v["height"].as_u64())
+        .is_some_and(|h| h > f.height())
+        && pin.is_none()
+    {
+        return Ok(None);
+    }
+    let mut conflict = None;
+    if let Some(old) = &previous {
+        let height: u64 = serde_json::from_value(old["height"].clone())?;
+        if f.height() < height {
             return Ok(None);
         }
-        sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
-            .bind(l.chain.to_string())
-            .bind(l.address.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
+        if nonce.is_some_and(|n| n < previous_nonce)
+            || (f.height() == height
+                && (nonce.is_some_and(|n| n != previous_nonce)
+                    || (balance.is_some()
+                        && old
+                            .get("balance_wei")
+                            .is_some_and(|v| v != &reported["balance_wei"]))))
+        {
+            conflict = Some(old);
+        }
+    }
+    if let Some(conflict) = conflict {
+        store::dispute_finalized_history(
+            &mut tx,
+            &chain,
+            Some(l.address.to_string()),
+            conflict,
+            &reported,
+        )
+        .await?;
         tx.commit().await?;
-        tracing::error!(chain=l.chain,sender=%l.address,event="lane.finalized_history_conflict");
         return Ok(None);
     }
     if row.try_get::<bool, _>("frozen")? {

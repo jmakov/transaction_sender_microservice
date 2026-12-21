@@ -312,6 +312,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221210246_track_lane_revision.sql"),
         include_str!("../../../db/migrations/20261221212102_pin_finalized_blocks.sql"),
         include_str!("../../../db/migrations/20261221212341_track_lane_backlog.sql"),
+        include_str!("../../../db/migrations/20261221213618_share_finalized_history.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -323,6 +324,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
 
 /// One isolated account, database schema and loopback node for targeted interleavings.
 struct LaneFixture {
+    rpc_url: String,
     pool: sqlx::PgPool,
     schema: String,
     lane: config::Lane,
@@ -353,6 +355,7 @@ impl LaneFixture {
         let lane = lanes[0].clone();
         let app = api::router(pool.clone(), lanes).await?;
         Ok(Self {
+            rpc_url: rpc,
             pool,
             schema,
             lane,
@@ -1515,6 +1518,51 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &path).await?["stage"], "final");
     Ok(path)
+}
+
+#[tokio::test]
+async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre::Result<()> {
+    for reported_height in [2, 3] {
+        let f = LaneFixture::new(4).await?;
+        let accounts = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
+            "senders":[{"address":address(KEY_A)?,"key_env":"A","fee_ceiling_wei":"3000000000000000"},
+                       {"address":address(KEY_B)?,"key_env":"B","fee_ceiling_wei":"3000000000000000"}]}]);
+        let lanes = config::lanes(&accounts.to_string(), |key| match key {
+            "RPC" => Some(f.rpc_url.clone()),
+            "A" => Some(KEY_A.to_owned()),
+            "B" => Some(KEY_B.to_owned()),
+            _ => None,
+        })?;
+        let app = api::router(f.pool.clone(), lanes.clone()).await?;
+        let first = submit_and_finalize(&f).await?;
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.height = 1;
+            node.finalized = 1;
+            node.branched_at = 2;
+            node.branch = 1;
+            node.mined.clear();
+        }
+        let second = post(&app, "second-sender", intent("slow", address(KEY_B)?)).await?;
+        worker::send_once(&f.pool, &lanes[1]).await?;
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.mine();
+            node.height = reported_height;
+            node.finalized = reported_height;
+        }
+        worker::observe_once(&f.pool, &lanes[1]).await?;
+        let a = get(&app, &first).await?;
+        let b = get(&app, &second).await?;
+        assert_eq!(a["stage"], "disputed");
+        assert_eq!(a["reason"], "finalized_history_conflict");
+        assert_eq!(b["stage"], "included");
+        assert_eq!(b["lane_frozen"], true);
+        let reopened = api::router(f.pool.clone(), lanes).await?;
+        assert_eq!(get(&reopened, &first).await?, a);
+        f.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
