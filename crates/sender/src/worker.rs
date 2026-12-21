@@ -30,54 +30,59 @@ async fn checkpoint(
     balance: Option<primitives::U256>,
 ) -> eyre::Result<Option<serde_json::Value>> {
     let chain = l.chain.to_string();
-    let previous = saved_checkpoint(pool, l).await?;
-    let highest = store::highest_pin(pool, &chain).await?;
     let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
-    let mut heights = collections::BTreeMap::new();
-    for anchor in highest.iter().chain(&previous) {
-        let height: u64 = serde_json::from_value(anchor["height"].clone())?;
-        if height <= f.height() {
-            heights.insert(height, None);
+    let (mut tx, row, previous) = loop {
+        let previous = saved_checkpoint(pool, l).await?;
+        let highest = store::highest_pin(pool, &chain).await?;
+        let mut heights = collections::BTreeMap::new();
+        for anchor in highest.iter().chain(&previous) {
+            let height: u64 = serde_json::from_value(anchor["height"].clone())?;
+            if height <= f.height() {
+                heights.insert(height, None);
+            }
         }
-    }
-    let walk = l.rpc.fill_ancestors(f.clone(), &mut heights).await;
-    let mut tx = pool.begin().await?;
-    if !store::lock_finality(&mut tx, &chain).await?
-        || store::highest_pin(&mut *tx, &chain).await? != highest
-    {
-        return Ok(None);
-    }
-    let row = store::lock_lane(&mut tx, l).await?;
-    if row.try_get::<Option<serde_json::Value>, _>("checkpoint")? != previous {
-        return Ok(None);
-    }
-    let pin = store::pinned_hash(&mut tx, &chain, f.height()).await?;
-    let mut fork = pin
-        .as_ref()
-        .filter(|hash| **hash != f.hash.to_string())
-        .map(|hash| json!({"height":f.height(),"hash":hash}));
-    for anchor in highest.iter().chain(&previous) {
-        let height: u64 = serde_json::from_value(anchor["height"].clone())?;
-        if let Some(Some(block)) = heights.get(&height)
-            && json!(block.hash) != anchor["hash"]
+        let walk = l.rpc.fill_ancestors(f.clone(), &mut heights).await;
+        let mut tx = pool.begin().await?;
+        if !store::lock_finality(&mut tx, &chain).await? {
+            return Ok(None);
+        }
+        let pin = store::pinned_hash(&mut tx, &chain, f.height()).await?;
+        let mut fork = pin
+            .as_ref()
+            .filter(|hash| **hash != f.hash.to_string())
+            .map(|hash| json!({"height":f.height(),"hash":hash}));
+        for anchor in highest.iter().chain(&previous) {
+            let height: u64 = serde_json::from_value(anchor["height"].clone())?;
+            if let Some(Some(block)) = heights.get(&height)
+                && json!(block.hash) != anchor["hash"]
+            {
+                fork = Some(anchor.clone());
+            }
+        }
+        if let Some(anchor) = fork {
+            store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &reported).await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let row = store::lock_lane(&mut tx, l).await?;
+        if store::highest_pin(&mut *tx, &chain).await? != highest
+            || row.try_get::<Option<serde_json::Value>, _>("checkpoint")? != previous
         {
-            fork = Some(anchor.clone());
+            // A competing pin committed during the ancestry walk. Recheck this same report.
+            tx.rollback().await?;
+            continue;
         }
-    }
-    if let Some(anchor) = fork {
-        store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &reported).await?;
-        tx.commit().await?;
-        return Ok(None);
-    }
-    walk?;
-    if highest
-        .as_ref()
-        .and_then(|v| v["height"].as_u64())
-        .is_some_and(|h| h > f.height())
-        && pin.is_none()
-    {
-        return Ok(None);
-    }
+        walk?;
+        if highest
+            .as_ref()
+            .and_then(|v| v["height"].as_u64())
+            .is_some_and(|h| h > f.height())
+            && pin.is_none()
+        {
+            return Ok(None);
+        }
+        break (tx, row, previous);
+    };
     let mut conflict = None;
     if let Some(old) = &previous {
         let height: u64 = serde_json::from_value(old["height"].clone())?;

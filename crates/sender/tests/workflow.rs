@@ -1604,6 +1604,58 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
 }
 
 #[tokio::test]
+async fn concurrent_checkpoint_keeps_the_report_that_proved_a_fork() -> eyre::Result<()> {
+    for height in [1, 2] {
+        let f = LaneFixture::new(4).await?;
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.height = height;
+            node.finalized = height;
+        }
+        let path = post(&f.app, "pending", intent("slow", address(KEY_A)?)).await?;
+        let mut other = f.pool.begin().await?;
+        let locker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM chain_finality WHERE chain='31337' FOR UPDATE",
+        )
+        .fetch_one(&mut *other)
+        .await?;
+        sqlx::query("INSERT INTO sender_lanes(chain,sender,checkpoint) VALUES ($1,$2,$3)")
+            .bind("31337")
+            .bind(address(KEY_B)?.to_string())
+            .bind(json!({"height":1,"hash":primitives::B256::ZERO,"nonce":0,"balance_wei":"0"}))
+            .execute(&mut *other)
+            .await?;
+
+        let (pool, lane) = (f.pool.clone(), f.lane.clone());
+        let send = tokio::spawn(async move { worker::send_once(&pool, &lane).await });
+        // Commit the competing pin only after the sender has read the old pins and requested the lock.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(locker)
+                .fetch_one(&f.pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        other.commit().await?;
+        send.await??;
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["lane_frozen"], true);
+        assert_eq!(view["broadcast_calls"], 0);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre::Result<()> {
     for reported_height in [2, 3] {
         let f = LaneFixture::new(4).await?;
