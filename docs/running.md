@@ -6,7 +6,7 @@
 
 Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It exercises the migrations on empty PostgreSQL, upgrades a previously frozen lane, verifies that rolling back preserves its public revision, checks the guard against deleting request history, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
 
-With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo nextest run --workspace --lib --test workflow`. Each database-backed test creates its own schema. The same command runs the self-contained tests alongside the workflows.
+With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo nextest run --workspace --lib --test cli --test workflow`. Each database-backed test creates its own schema. The same command runs the self-contained tests alongside the workflows.
 
 ## Start the HTTP service
 
@@ -27,10 +27,12 @@ export SENDER_NETWORKS="$(cat <<EOF
 EOF
 )"
 dbmate --no-dump-schema migrate
-cargo +stable run -p transaction-sender
+cargo +stable run -p transaction-sender -- --listen 127.0.0.1:8080
 ```
 
-The default listener is `127.0.0.1:8080`. `SENDER_LISTEN` can select another loopback address. Only the trusted solver should have local write access. RPC URLs, signing keys, signed envelopes and database backups require the same access boundary as the sender. A restored or incomplete database requires manual reconciliation against every possibly published nonce before starting the process. The service assumes complete local ownership history. Before it opens the listener or starts workers, it checks stored included and final receipts against their signed envelopes. This local check reads 64 projections per batch. A mismatch marks the request disputed and freezes its lane. Older canonical or final records that lack the inclusion block’s base fee return to provisional `included` with `reason: rechecking_block_fee`. The observer uses the saved receipt and block history to re-establish the milestone. This works even if the receipt endpoint now returns null. A deconfigured lane needs its RPC profile restored for this recheck.
+`--listen` overrides `SENDER_LISTEN` and defaults to `127.0.0.1:8080` when both are absent. Both accept loopback addresses only. RPC endpoints and private keys come from the environment variables named by `rpc_env` and `key_env` in each profile.
+
+Only the trusted solver should have local write access. RPC URLs, signing keys, signed envelopes and database backups require the same access boundary as the sender. A restored or incomplete database requires manual reconciliation against every possibly published nonce before starting the process. The service assumes complete local ownership history. Before it opens the listener or starts workers, it checks stored included and final receipts against their signed envelopes. This local check reads 64 projections per batch. A mismatch marks the request disputed and freezes its lane. Older canonical or final records that lack the inclusion block’s base fee return to provisional `included` with `reason: rechecking_block_fee`. The observer uses the saved receipt and block history to re-establish the milestone. This works even if the receipt endpoint now returns null. A deconfigured lane needs its RPC profile restored for this recheck.
 
 Startup requires the chain ID and sender address of every lane with unresolved requests or published finals. If startup reports `restore required sender lane`, restore that pair in `SENDER_NETWORKS` with its RPC and signer, then restart. A lane containing only refusals or expirations before broadcast can be omitted.
 

@@ -12,6 +12,7 @@ test = false
 [dependencies]
 alloy = { version = "2.9", default-features = false, features = ["std", "serde", "consensus", "eips", "secp256k1"] }
 axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
 eyre = "0.6"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
