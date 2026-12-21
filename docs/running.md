@@ -30,6 +30,8 @@ cargo +stable run -p transaction-sender
 
 The default listener is `127.0.0.1:8080`. `SENDER_LISTEN` can select another loopback address. Only the trusted solver should have local write access. RPC URLs, signing keys, signed envelopes and database backups require the same access boundary as the sender. A restored or incomplete database requires manual reconciliation against every possibly published nonce before starting the process. The service assumes complete local ownership history. Before it opens the listener or starts workers, it checks stored included and final receipts against their signed envelopes. This local check reads 64 projections per batch. A mismatch marks the request disputed and freezes its lane. Older canonical or final records that lack the inclusion block’s base fee return to provisional `included` with `reason: rechecking_block_fee`. The observer uses the saved receipt and block history to re-establish the milestone. This works even if the receipt endpoint now returns null. A deconfigured lane needs its RPC profile restored for this recheck.
 
+Startup requires the chain ID and sender address of every lane with unresolved requests or published finals. If startup reports `restore required sender lane`, restore that pair in `SENDER_NETWORKS` with its RPC and signer, then restart. A lane containing only refusals or expirations before broadcast can be omitted.
+
 ## Submit and retrieve a receipt
 
 ```sh

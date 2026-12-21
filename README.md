@@ -16,6 +16,8 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 ## Design
 
+Startup requires a configured worker lane for each chain and sender with outstanding work or published finals.
+
 PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. The first committed dispatch claim opens the next nonce on that lane. If an unsent reservation expires, the next eligible request reuses its nonce. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
 
 Receipt gas use and price must fit the signed transaction. Before publishing canonical inclusion, the sender verifies cumulative gas against the block’s gas usage and the effective price against its base fee. Inclusion and retraction both require a branch that extends the stored finalized checkpoint. Receipts on an unverified branch remain provisional. Retained receipts can reach finality during a receipt RPC outage.

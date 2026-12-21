@@ -1304,6 +1304,44 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
 }
 
 #[tokio::test]
+async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let (_, rpc, server) = serve(31338).await?;
+    let profile = json!([{"name":"fast","chain_id":31338,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
+        "senders":[{"address":address(KEY_B)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000"}]}]);
+    let other = config::lanes(&profile.to_string(), |k| match k {
+        "KEY" => Some(KEY_B.to_owned()),
+        "RPC" => Some(rpc.clone()),
+        _ => None,
+    })?;
+    // An idle lane can be omitted. Later its work needs the original chain and signer.
+    drop(api::router(f.pool.clone(), other.clone()).await?);
+    let path = submit_and_send(&f, "in-flight").await?;
+    for stage in ["tracking", "final"] {
+        let error = api::router(f.pool.clone(), other.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("chain 31337 sender {}", address(KEY_A)?))
+        );
+        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        assert_eq!(get(&app, &path).await?["stage"], stage);
+        if stage == "tracking" {
+            {
+                let mut n = f.node.lock().expect("fixture");
+                n.mine();
+                n.finalized = n.height;
+            }
+            worker::observe_once(&f.pool, &f.lane).await?;
+        }
+    }
+    server.abort();
+    f.close().await
+}
+
+#[tokio::test]
 async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let path = submit_and_finalize(&f).await?;

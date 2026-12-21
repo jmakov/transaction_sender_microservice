@@ -4,7 +4,7 @@ use axum::response::IntoResponse;
 use axum::{extract, http, response, routing};
 use serde_json::json;
 use sqlx::Row;
-use std::sync;
+use std::{collections, sync};
 
 #[derive(Clone)]
 struct State {
@@ -14,6 +14,25 @@ struct State {
 
 /// Create the HTTP routes. Register the configured lanes before serving requests.
 pub async fn router(pool: sqlx::PgPool, lanes: Vec<config::Lane>) -> eyre::Result<axum::Router> {
+    let configured: collections::HashSet<_> = lanes
+        .iter()
+        .map(|lane| (lane.chain.to_string(), lane.address.to_string()))
+        .collect();
+    let required = sqlx::query_as::<_, (String, String)>(
+        "SELECT chain,sender FROM sender_lanes l WHERE EXISTS (
+            SELECT FROM intents i WHERE (i.chain,i.sender)=(l.chain,l.sender)
+            AND i.stage NOT IN ('expired_before_broadcast','refused')) ORDER BY chain,sender",
+    )
+    .fetch_all(&pool)
+    .await?;
+    for lane in required {
+        eyre::ensure!(
+            configured.contains(&lane),
+            "restore required sender lane for chain {} sender {}",
+            lane.0,
+            lane.1
+        );
+    }
     crate::store::verify_saved_receipts(&pool).await?;
     for lane in &lanes {
         sqlx::query("INSERT INTO sender_lanes(chain,sender) VALUES($1,$2) ON CONFLICT DO NOTHING")
