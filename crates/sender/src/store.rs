@@ -281,7 +281,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
     let mut after: Option<uuid::Uuid> = None;
     loop {
         let rows = sqlx::query(
-            "SELECT i.id,i.receipt,i.signed_bytes,i.canonicality,
+            "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,
                 (SELECT evidence FROM observations o WHERE o.request_id=i.id
                  AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence->>'canonicality'='canonical'
                  ORDER BY seq DESC LIMIT 1) AS proof
@@ -307,7 +307,8 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 serde_json::from_value(proof["block_gas_used"].clone())?;
             let gas_limit: Option<primitives::U64> =
                 serde_json::from_value(proof["block_gas_limit"].clone())?;
-            if !receipt.matches_envelope(&tx) {
+            let intent = serde_json::from_value(row.try_get("body")?)?;
+            if !receipt.matches_intent(&intent, *tx.tx_hash()) || !receipt.matches_envelope(&tx) {
                 dispute(
                     pool,
                     id,
@@ -520,7 +521,7 @@ pub async fn assess(
         .then(|| serde_json::from_value::<u64>(checkpoint["nonce"].clone()))
         .transpose()?;
     let row = sqlx::query(
-        "SELECT stage,receipt,canonicality,finality,nonce::text,signed_bytes,
+        "SELECT stage,body,receipt,canonicality,finality,nonce::text,signed_bytes,
             CASE WHEN reason IN ('rechecking_block_fee','rechecking_block_gas') THEN
                 (SELECT evidence->>'block_hash' FROM observations WHERE request_id=$1 AND evidence->>'finality'='finalized'
                  ORDER BY seq DESC LIMIT 1) END AS published_block FROM intents WHERE id=$1 FOR UPDATE",
@@ -539,6 +540,12 @@ pub async fn assess(
         return Ok(());
     }
     let signed = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
+    let intent = serde_json::from_value(row.try_get("body")?)?;
+    if !r.matches_intent(&intent, *signed.tx_hash()) {
+        tx.rollback().await?;
+        dispute(pool, id, json!({"invalid_receipt":r}), "receipt_mismatch").await?;
+        return Ok(());
+    }
     if !r.matches_envelope(&signed)
         || (canonical && !r.fits_block_gas(block.gas_used, block.gas_limit))
     {

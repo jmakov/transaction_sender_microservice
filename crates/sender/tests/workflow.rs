@@ -1233,6 +1233,28 @@ async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> 
 }
 
 #[tokio::test]
+async fn restart_disputes_inconsistent_receipt_identity_or_status() -> eyre::Result<()> {
+    for change in [
+        json!({"from":address(KEY_B)?}),
+        json!({"to":address(KEY_B)?}),
+        json!({"status":"0x2"}),
+    ] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_finalize(&f).await?;
+        sqlx::query("UPDATE intents SET receipt=receipt || $1 WHERE idem_key='first-final'")
+            .bind(change)
+            .execute(&f.pool)
+            .await?;
+        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let view = get(&app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["lane_frozen"], true);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "recover", intent("slow", address(KEY_A)?)).await?;

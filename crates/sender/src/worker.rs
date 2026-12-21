@@ -422,8 +422,7 @@ async fn validate(
     hash: primitives::B256,
     r: &rpc::Receipt,
 ) -> eyre::Result<bool> {
-    if r.transaction_hash != hash || r.from != i.sender || r.to != i.to || r.status.to::<u64>() > 1
-    {
+    if !r.matches_intent(i, hash) {
         store::dispute(
             pool,
             id,

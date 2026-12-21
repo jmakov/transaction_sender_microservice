@@ -239,6 +239,13 @@ pub(crate) fn signed_envelope(mut bytes: &[u8]) -> eyre::Result<consensus::TxEnv
     Ok(tx)
 }
 impl Receipt {
+    pub fn matches_intent(&self, intent: &crate::model::Intent, hash: primitives::B256) -> bool {
+        self.transaction_hash == hash
+            && self.from == intent.sender
+            && self.to == intent.to
+            && self.status.to::<u64>() <= 1
+    }
+
     /// Supplied log positions and identities must describe this one ordered inclusion.
     pub fn logs_consistent(&self) -> bool {
         (!self.status.is_zero() || self.logs.is_empty())
@@ -264,6 +271,7 @@ impl Receipt {
     /// Check the receipt against the actual envelope kept before dispatch, including on restart.
     pub fn matches_envelope(&self, tx: &consensus::TxEnvelope) -> bool {
         tx.tx_hash() == &self.transaction_hash
+            && tx.to() == Some(self.to)
             && self.logs_consistent()
             && self.tx_type.is_none_or(|t| t.to::<u64>() == 2)
             && self.contract_address.is_none()
