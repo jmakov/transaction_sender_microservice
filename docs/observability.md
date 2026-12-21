@@ -1,8 +1,12 @@
-# Diagnosing the transaction sender with OpenObserve
+# Transaction sender diagnostics and OpenObserve integration plan
 
-The Rust sender exports logs, metrics and traces to the existing OpenObserve instance. PostgreSQL holds nonce ownership, signed attempts and every distinct receipt observation and assessment. The revisioned status GET and resumable SSE stream read committed evidence. A dashboard can help find a stuck request. Only the evidence API can tell fulfillment or settlement which receipt currently supports a decision. [Interactive example · lost RPC reply during an OpenObserve outage](diagrams/observability.html)
+## Diagnose a request today
 
-## Rust integration
+Poll the `Location` returned by POST (`GET /transactions/{id}`). Check `stage`, `reason`, `active_sends` and `lane_frozen` to see whether sending can continue. For fulfillment and settlement, read the receipt together with its canonicality, finality and revision. Earlier observations remain in `history`. [Status fields and recovery actions](running.md#submit-and-retrieve-a-receipt)
+
+The sender writes structured events locally. Look for `dispatch.claimed` by request ID and `lane.finalized_history_conflict` by chain and sender. OpenObserve export, dashboards, alerts and resumable SSE delivery are planned. The diagram and specifications below describe that proposed integration. [Proposed workflow · lost RPC reply during an OpenObserve outage](diagrams/observability.html)
+
+## Planned Rust integration
 
 Use `tracing` for structured events and spans, `tracing-opentelemetry` for the span layer, `opentelemetry-appender-tracing` for the log bridge, and OpenTelemetry counters, gauges and histograms for metrics. Use `opentelemetry-otlp` to send directly over HTTPS. Batch logs and sampled spans in bounded background queues. Export aggregated metrics periodically. Set `service.name=transaction-sender` on all three signals. [OpenObserve’s Rust integration](https://openobserve.ai/opentelemetry/rust/)
 
@@ -26,7 +30,7 @@ First broadcast means the first RPC send attempted for a request, even if its ac
 
 Metric labels come from fixed operation, result and milestone sets, configured chains and bounded sender/endpoint aliases. Request IDs, nonces, tx/block hashes and raw errors never become metric labels. Allowlist exported fields at instrumentation time, including fields attached automatically to HTTP/SQL spans. Exclude private keys, signed bytes, calldata, event payloads, headers, raw URLs, bind values and full RPC errors. Telemetry and evidence have independent retention. [OpenObserve Rust signal correlation](https://openobserve.ai/opentelemetry/rust/) · [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
 
-## Dashboard and alerts
+## Proposed dashboard and alerts
 
 | Operator question | Panel or alert | First check |
 |---|---|---|
@@ -36,7 +40,7 @@ Metric labels come from fixed operation, result and milestone sets, configured c
 | Is receipt delivery slow? | Time from local receipt detection to durable revision and from commit to SSE write. Count reconnects and replayed revisions separately. | Compare the GET revision with the last cursor the reader supplied. An SSE write establishes only a server-side write. Processed-by-consumer latency requires a measurement at that consumer. |
 | Can we trust the graphs? | Show last received metric interval alongside traffic and gaps. Surface exporter failures and drops locally even during total backend outage. | Check local diagnostics and the evidence API. Reconcile exact transaction counts or spend against distinct canonical receipt records at a stated milestone. A status-0 inclusion also incurs fees. |
 
-Configure slow-progress windows per chain from its first representative run. Gate these warnings on outstanding work. Nonce-ownership and finalized-history contradictions alert on the first evidenced violation regardless of traffic. Both fulfillment and settlement receive corrections through the evidence stream. An alert grants neither system authority to release funds. [OpenObserve alert conditions](https://openobserve.ai/docs/user-guide/analytics/alerts/alert-conditions/) · [Receipt latency measurement](receipt-latency.md)
+Configure slow-progress windows per chain from its first representative run. Gate these warnings on outstanding work. Alert on the first proven nonce-ownership or finalized-history contradiction regardless of traffic. Fulfillment and settlement poll GET for corrections today. The planned SSE stream would deliver the same revisions. Settlement retains authority over release. [OpenObserve alert conditions](https://openobserve.ai/docs/user-guide/analytics/alerts/alert-conditions/) · [Receipt latency measurement](receipt-latency.md)
 
 ## Acceptance scenarios for implementation
 
