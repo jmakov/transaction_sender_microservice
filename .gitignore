@@ -1,4 +1,6 @@
 /target/
 /.idea/
 /.worktrees/
+/docs/diagrams/.checks/
+/docs/diagrams/*.delivery.json
 .env

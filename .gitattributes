@@ -1,0 +1,2 @@
+# Archify sources live beside their byte-verified standalone exports.
+docs/diagrams/*.html binary linguist-generated=true

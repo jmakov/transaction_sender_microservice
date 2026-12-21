@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Using Base sequencer inclusion as evidence",
+    "locale": "en",
+    "output": "docs/diagrams/base-sequencer-inclusion.html",
+    "quality_profile": "showcase",
+    "feedback_links": false
+  },
+  "participants": [
+    { "id": "base", "type": "external", "label": "Base node", "sublabel": "Serves receipts and heads" },
+    { "id": "sender", "type": "backend", "label": "Transaction sender", "sublabel": "Tracks signed attempts" },
+    { "id": "fulfill", "type": "backend", "label": "Fulfillment", "sublabel": "Verifies delivery" },
+    { "id": "settle", "type": "backend", "label": "Settlement", "sublabel": "Reconciles payments" }
+  ],
+  "segments": [
+    { "from": 151, "to": 239, "label": "Submission" },
+    { "from": 257, "to": 389, "label": "Sequencer inclusion" },
+    { "from": 406, "to": 579, "label": "Reorg before L1 finality" }
+  ],
+  "messages": [
+    { "id": "submit", "from": "sender", "to": "base", "y": 177, "label": "Submit signed attempt", "variant": "default", "detail": "The sender already holds the signed attempt and request identifier." },
+    { "id": "ack", "from": "base", "to": "sender", "y": 214, "label": "Hash acknowledged", "variant": "return", "detail": "A successful RPC submission leaves execution and inclusion unresolved." },
+    { "id": "receipt", "from": "base", "to": "sender", "y": 282, "label": "Receipt in sealed block X", "variant": "return", "detail": "Match the attempt hash and verify X is on the current Base chain. In this example status is 1 and the receipt contains a delivery event." },
+    { "id": "provisional", "from": "sender", "to": "fulfill", "y": 323, "label": "Early fill evidence", "variant": "emphasis", "detail": "Fulfillment checks the event against contract, order, asset, recipient and amount. A match permits a provisional display in this example." },
+    { "id": "shared", "from": "sender", "to": "settle", "y": 364, "label": "Same receipt for X", "variant": "default", "detail": "Settlement can observe fees and the fill immediately. Its release threshold and evidence of actual payment belong to its own policy." },
+    { "id": "orphan", "from": "base", "to": "sender", "y": 431, "label": "Branch excludes X", "variant": "return", "detail": "Canonical ancestry establishes that another block occupies the height of X. A single missing receipt would leave the observation disputed." },
+    { "id": "reopen", "from": "sender", "to": "fulfill", "y": 472, "label": "Withdraw evidence for X", "variant": "emphasis", "detail": "The request remains the same. Fulfillment can reopen the provisional verdict that depended on X." },
+    { "id": "reconcile", "from": "sender", "to": "settle", "y": 513, "label": "Mark X orphaned", "variant": "default", "detail": "Reconcile any action already taken. A payment recorded on another chain has its own history." },
+    { "id": "track", "from": "sender", "to": "base", "y": 554, "label": "Recheck existing attempts", "variant": "default", "detail": "Resume tracking every signed attempt for the request. A re-inclusion gets its own block-bound evidence and execution result." }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Normal progression", "items": ["If X survives, the sender can later report L1 batch inclusion and L1 batch finality for it."] },
+    { "dot": "amber", "title": "Included revert", "items": ["A status-0 receipt still proves execution in X. Fulfillment records no successful fill from it."] }
+  ]
+}

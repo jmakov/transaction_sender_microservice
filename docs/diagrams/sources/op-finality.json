@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "When is an OP Mainnet fill final?",
+    "locale": "en",
+    "output": "docs/diagrams/op-finality.html",
+    "quality_profile": "showcase",
+    "feedback_links": false
+  },
+  "participants": [
+    { "id": "l1", "type": "external", "label": "Ethereum", "sublabel": "Orders batch data" },
+    { "id": "op", "type": "external", "label": "OP Mainnet node", "sublabel": "Tracks L2 block heads" },
+    { "id": "sender", "type": "backend", "label": "Transaction sender", "sublabel": "Checks receipt ancestry" },
+    { "id": "readers", "type": "backend", "label": "Evidence consumers", "sublabel": "Fulfillment and settlement", "explanation": "Both systems can independently read the evidence. Each owns the threshold for its next action." }
+  ],
+  "segments": [
+    { "from": 151, "to": 240, "label": "Sequencer inclusion" },
+    { "from": 260, "to": 420, "label": "L1 finality stalls" },
+    { "from": 441, "to": 572, "label": "L1 finality resumes" }
+  ],
+  "messages": [
+    { "id": "receipt", "from": "op", "to": "sender", "y": 177, "label": "Receipt in block X", "variant": "return", "detail": "The sequencer included the fill. Store its transaction hash, receipt and L2 block hash X." },
+    { "id": "included", "from": "sender", "to": "readers", "y": 215, "label": "Unsafe inclusion", "variant": "default", "detail": "The observed execution may still be orphaned. A successful receipt alone cannot establish that the user's order terms were met." },
+    { "id": "posted", "from": "l1", "to": "op", "y": 285, "label": "Batch data included", "variant": "default", "detail": "The L2 node derives block X from data now available on the canonical Ethereum chain." },
+    { "id": "safe", "from": "op", "to": "sender", "y": 323, "label": "Safe head covers X", "variant": "return", "detail": "The sender verifies X is the safe L2 head or an ancestor of it. The L2 finalized head still precedes X." },
+    { "id": "depth", "from": "op", "to": "sender", "y": 361, "label": "More L2 blocks", "variant": "return", "detail": "More successor blocks accrue while the relevant L1 block awaits finalization. Depth cannot establish L1 finality." },
+    { "id": "wait", "from": "sender", "to": "readers", "y": 398, "label": "Safe · finality pending", "variant": "emphasis", "detail": "A consumer that requires finality keeps waiting. No timeout or extra L2 blocks promote X." },
+    { "id": "anchor", "from": "l1", "to": "op", "y": 466, "label": "Batch block finalized", "variant": "default", "detail": "Ethereum finalizes the canonical history containing the batch data. The OP node advances the derived finalized L2 head." },
+    { "id": "ancestry", "from": "op", "to": "sender", "y": 506, "label": "Finalized head covers X", "variant": "return", "detail": "Verify that the observed finalized L2 head descends from X or equals X. Merely reaching X's height on a different branch fails this check." },
+    { "id": "final", "from": "sender", "to": "readers", "y": 548, "label": "Final receipt for X", "variant": "emphasis", "detail": "The original receipt and the observed finalized head are now tied to one chain history. Fulfillment still verifies delivery, and settlement still reconciles credit." }
+  ],
+  "cards": [
+    { "dot": "amber", "title": "If block X is orphaned", "items": ["Withdraw its provisional receipt and check all signed attempts. A replacement can land with a different execution result."] },
+    { "dot": "cyan", "title": "If the fill starts a withdrawal", "items": ["OP Standard Bridge withdrawal eligibility has its own waiting period. The L2 transaction can finalize earlier."] }
+  ]
+}
