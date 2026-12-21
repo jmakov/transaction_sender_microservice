@@ -29,3 +29,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 proptest = "1"
+jsonschema = { version = "0.67", default-features = false }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }

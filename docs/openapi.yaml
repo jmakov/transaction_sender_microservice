@@ -1,0 +1,336 @@
+openapi: 3.1.1
+info:
+  title: Transaction sender
+  version: 1.0.0
+  description: |
+    A trusted local solver submits EVM transfers or contract calls and polls for execution evidence.
+    The sender manages signing, fees, nonce allocation and observation. The solver verifies business
+    effects. Settlement authorization belongs to the downstream settlement system.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default local listener
+paths:
+  /transactions:
+    post:
+      operationId: submitTransaction
+      summary: Admit an intent for asynchronous execution
+      description: |
+        Persist the validated intent and key before acknowledging it. Preflight, signing and broadcast
+        happen asynchronously. If the reply is lost, resend the same intent with the same key.
+        Matching normalized fields return the original ID, even when the lane is at capacity.
+        Reusing the key with a different intent returns 409. A new key identifies independent work.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: A caller-chosen key, unique across the sender service, 1–128 ASCII bytes.
+          schema: {type: string, minLength: 1, maxLength: 128, pattern: '^[\u0009\u0020-\u007e]+$'}
+          example: fill-42
+      requestBody:
+        required: true
+        description: Maximum HTTP body size is 256 KiB.
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Intent'}
+            examples:
+              transfer:
+                summary: Send one wei on a configured network
+                value:
+                  network: slow
+                  sender: '0x1111111111111111111111111111111111111111'
+                  to: '0x2222222222222222222222222222222222222222'
+                  value: '1'
+                  data: '0x'
+      responses:
+        '202':
+          description: Durable admission or matching replay. Poll Location for the current result.
+          headers:
+            Location:
+              required: true
+              description: Relative path for the ID in the response body.
+              schema: {type: string, format: uri-reference}
+              example: /transactions/00000000-0000-4000-8000-000000000042
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Admission'}
+              example: {id: 00000000-0000-4000-8000-000000000042}
+        '400':
+          description: Invalid or missing idempotency key (JSON), or malformed JSON syntax (plain text).
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+            text/plain: {schema: {type: string}}
+        '409':
+          description: The key is already bound to another intent.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: idempotency key already bound}
+        '413':
+          description: Request body exceeds the size limit.
+          content:
+            text/plain: {schema: {type: string}}
+        '415':
+          description: Expected a JSON content type.
+          content:
+            text/plain: {schema: {type: string}}
+        '422':
+          description: Unsupported network/sender pair (JSON), or invalid request fields (plain text).
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+            text/plain: {schema: {type: string}}
+        '429':
+          description: New work exceeds this lane's admission or outstanding-request limit.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /transactions/{id}:
+    get:
+      operationId: getTransaction
+      summary: Retrieve the current evidence and its history
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Durable request ID returned by admission.
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: |
+            Current snapshot for a known request, including refusals, reverts and disputes.
+            A provisional receipt can be retracted after a reorg. If sending stops with a null
+            receipt after a dispatch claim, the sender continues observing for late inclusion.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TransactionStatus'}
+              examples:
+                exhausted:
+                  summary: Sending stopped after four calls and the transaction may still be mined
+                  value:
+                    id: 00000000-0000-4000-8000-000000000042
+                    network: slow
+                    chain_id: '31337'
+                    sender: '0x1111111111111111111111111111111111111111'
+                    stage: tracking
+                    reason: attempt_budget_exhausted
+                    revision: 6
+                    lane_revision: 0
+                    nonce: '0'
+                    attempt_hashes: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']
+                    broadcast_calls: 4
+                    broadcast_call_limit: 4
+                    send_deadline_ms: 1800000090000
+                    active_sends: false
+                    lane_frozen: false
+                    canonicality: unknown
+                    finality: unconfirmed
+                    receipt: null
+                    history: []
+                reverted:
+                  summary: The same transaction was later included and finalized with an EVM revert
+                  value:
+                    id: 00000000-0000-4000-8000-000000000042
+                    network: slow
+                    chain_id: '31337'
+                    sender: '0x1111111111111111111111111111111111111111'
+                    stage: final
+                    reason: null
+                    revision: 8
+                    lane_revision: 0
+                    nonce: '0'
+                    attempt_hashes: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']
+                    broadcast_calls: 4
+                    broadcast_call_limit: 4
+                    send_deadline_ms: 1800000090000
+                    active_sends: false
+                    lane_frozen: false
+                    canonicality: canonical
+                    finality: finalized
+                    receipt: &revertedReceipt
+                      transactionHash: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+                      blockHash: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+                      blockNumber: '0x2'
+                      transactionIndex: '0x0'
+                      from: '0x1111111111111111111111111111111111111111'
+                      to: '0x2222222222222222222222222222222222222222'
+                      status: '0x0'
+                      gasUsed: '0x5208'
+                      cumulativeGasUsed: '0x5208'
+                      effectiveGasPrice: '0xc'
+                      contractAddress: null
+                      logs: []
+                    history:
+                      - receipt: *revertedReceipt
+                      - canonicality: canonical
+                        finality: finalized
+                        block_hash: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+                        anchor: '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+                        base_fee_per_gas: '0xa'
+                        block_gas_used: '0x5208'
+                        block_gas_limit: '0x1e8480'
+                        block_transaction_count: 1
+        '400':
+          description: Malformed request UUID.
+          content:
+            text/plain: {schema: {type: string}}
+        '404':
+          description: Unknown request ID.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: unknown request}
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  responses:
+    Unavailable:
+      description: Storage is unavailable or the stored data cannot be read.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+  schemas:
+    Address:
+      type: string
+      pattern: '^0x[0-9a-fA-F]{40}$'
+    Hash:
+      type: string
+      pattern: '^0x[0-9a-fA-F]{64}$'
+    Bytes:
+      type: string
+      pattern: '^0x([0-9a-fA-F]{2})*$'
+    Quantity:
+      type: string
+      description: Unsigned hexadecimal EVM quantity.
+      pattern: '^0x[0-9a-fA-F]+$'
+    Wei:
+      type: string
+      description: Unsigned decimal wei, from 0 through 2^256 − 1. JSON numbers are rejected.
+      pattern: '^[0-9]+$'
+    Intent:
+      type: object
+      additionalProperties: false
+      required: [network, sender, to, value, data]
+      properties:
+        network: {type: string, description: Configured network name.}
+        sender:
+          $ref: '#/components/schemas/Address'
+          description: Configured sender on this network.
+        to: {$ref: '#/components/schemas/Address'}
+        value: {$ref: '#/components/schemas/Wei'}
+        data:
+          $ref: '#/components/schemas/Bytes'
+          description: Call data. Use 0x for an empty payload.
+        execution_fee_ceiling_wei:
+          description: Optional tighter execution-fee ceiling. A configured rollup surcharge is separate.
+          anyOf: [{$ref: '#/components/schemas/Wei'}, {type: 'null'}]
+        send_deadline_ms:
+          type: [integer, 'null']
+          format: int64
+          description: Earlier cutoff for new dispatch calls, in Unix milliseconds. The configured window starts at admission.
+    Admission:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: {type: string, format: uuid}
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: {type: string}
+    TransactionStatus:
+      type: object
+      additionalProperties: false
+      required: [id, network, chain_id, sender, stage, reason, revision, lane_revision, nonce, attempt_hashes, broadcast_calls, broadcast_call_limit, send_deadline_ms, active_sends, lane_frozen, canonicality, finality, receipt, history]
+      properties:
+        id: {type: string, format: uuid}
+        network: {type: string}
+        chain_id: {type: string, pattern: '^[0-9]+$'}
+        sender: {$ref: '#/components/schemas/Address'}
+        stage:
+          type: string
+          enum: [accepted, signed, tracking, included, final, expired_before_broadcast, refused, disputed]
+          description: |
+            accepted and signed precede the first dispatch claim. tracking means broadcast may have occurred.
+            included publishes a provisional receipt; final records verified finalized inclusion.
+            expired_before_broadcast and refused end a request before dispatch. disputed flags contradictory evidence.
+        reason:
+          type: [string, 'null']
+          description: Machine-readable detail when available. Examples include attempt_budget_exhausted, send_deadline_elapsed and finalized_nonce_consumed.
+        revision: {type: integer, format: int64, minimum: 1, description: Includes request and lane changes. A deadline can expire between revisions.}
+        lane_revision: {type: integer, format: int64, minimum: 0}
+        nonce: {type: [string, 'null'], pattern: '^[0-9]+$', description: Decimal account nonce when assigned.}
+        attempt_hashes:
+          type: array
+          items: {$ref: '#/components/schemas/Hash'}
+          description: Known signed transaction hashes. A signed hash alone does not establish broadcast.
+        broadcast_calls: {type: integer, minimum: 0, description: Durably claimed dispatch calls including retries.}
+        broadcast_call_limit: {type: integer, minimum: 1}
+        send_deadline_ms: {type: integer, format: int64, description: Effective cutoff in Unix milliseconds.}
+        active_sends:
+          type: [boolean, 'null']
+          description: True while dispatch remains eligible. Eligibility can be unknown for an assigned nonce without a checkpoint. Observation can continue after dispatch stops.
+        lane_frozen: {type: boolean, description: New dispatches on this network/sender lane are suspended.}
+        canonicality: {type: string, enum: [unknown, canonical, orphaned]}
+        finality: {type: string, enum: [unconfirmed, included, finalized]}
+        receipt:
+          description: Current receipt if available. A disputed projection can retain conflicting values for investigation.
+          anyOf: [{$ref: '#/components/schemas/Receipt'}, {type: 'null'}]
+        history:
+          type: array
+          description: Retained public evidence in observation order, including superseded inclusions, acknowledgements and disputes.
+          items: {$ref: '#/components/schemas/Evidence'}
+      if: {properties: {stage: {const: final}}}
+      then:
+        properties:
+          canonicality: {const: canonical}
+          finality: {const: finalized}
+          receipt: {type: object, properties: {status: {enum: ['0x0', '0x1']}}}
+    Receipt:
+      type: object
+      required: [transactionHash, blockHash, blockNumber, status, from, to, transactionIndex, gasUsed, cumulativeGasUsed, effectiveGasPrice, logs]
+      properties:
+        transactionHash: {$ref: '#/components/schemas/Hash'}
+        blockHash: {$ref: '#/components/schemas/Hash'}
+        blockNumber: {$ref: '#/components/schemas/Quantity'}
+        status:
+          $ref: '#/components/schemas/Quantity'
+          description: A verified 0x1 is EVM success and 0x0 is revert. The solver verifies the business effect separately.
+        from: {$ref: '#/components/schemas/Address'}
+        to: {$ref: '#/components/schemas/Address'}
+        transactionIndex: {$ref: '#/components/schemas/Quantity'}
+        gasUsed: {$ref: '#/components/schemas/Quantity'}
+        cumulativeGasUsed: {$ref: '#/components/schemas/Quantity'}
+        effectiveGasPrice: {$ref: '#/components/schemas/Quantity'}
+        logs: {type: array, items: {$ref: '#/components/schemas/Log'}}
+        contractAddress: {anyOf: [{$ref: '#/components/schemas/Address'}, {type: 'null'}]}
+        logsBloom: {type: string, pattern: '^0x[0-9a-fA-F]{512}$'}
+        type: {$ref: '#/components/schemas/Quantity'}
+        l1Fee: {$ref: '#/components/schemas/Quantity'}
+    Log:
+      type: object
+      required: [address, topics, data]
+      properties:
+        address: {$ref: '#/components/schemas/Address'}
+        topics: {type: array, items: {$ref: '#/components/schemas/Hash'}}
+        data: {$ref: '#/components/schemas/Bytes'}
+        logIndex: {anyOf: [{$ref: '#/components/schemas/Quantity'}, {type: 'null'}]}
+        transactionIndex: {anyOf: [{$ref: '#/components/schemas/Quantity'}, {type: 'null'}]}
+        transactionHash: {anyOf: [{$ref: '#/components/schemas/Hash'}, {type: 'null'}]}
+        blockHash: {anyOf: [{$ref: '#/components/schemas/Hash'}, {type: 'null'}]}
+        blockNumber: {anyOf: [{$ref: '#/components/schemas/Quantity'}, {type: 'null'}]}
+        removed: {type: [boolean, 'null']}
+    Evidence:
+      type: object
+      description: Open record. Additional fields describe the specific observation or dispute. Raw provider metadata is private.
+      not: {required: [source]}
+      properties:
+        receipt: {type: object, description: Receipt as observed at the time, including evidence later disputed.}
+        submission: {type: string, description: rpc_acknowledged means the node returned the expected hash.}
+        transaction_hash: {$ref: '#/components/schemas/Hash'}
+        broadcast_call: {type: integer, minimum: 1}
+        block_hash: {$ref: '#/components/schemas/Hash'}
+        anchor: {$ref: '#/components/schemas/Hash', description: Head hash used to assess this inclusion.}
+        canonicality: {type: string}
+        finality: {type: string}
+        dispute: {type: string}

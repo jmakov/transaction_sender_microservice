@@ -4,9 +4,11 @@ Rust HTTP service for a trusted solver. It accepts a transfer or contract call, 
 
 ## Usage
 
+The [OpenAPI contract](docs/openapi.yaml) documents both HTTP endpoints, idempotent retries, polling and receipt outcomes.
+
 Run one sender instance per database. Supply the PostgreSQL URL with `--database-url` or `DATABASE_URL`. Use `--listen` to select the local HTTP address and `cargo run -- --help` for all startup options. Network profiles, RPC endpoints and signer keys come from the environment.
 
-Run `cargo nextest run` from this directory for the self-contained tests. These cover request validation, fee calculations, transaction signing and receipt log validation.
+Run `cargo nextest run` from this directory for the self-contained tests. These cover request validation, fee calculations, transaction signing, receipt log validation and OpenAPI examples.
 
 For the HTTP-to-final-receipt acceptance suite, use Rust stable, cargo-nextest and Podman.
 

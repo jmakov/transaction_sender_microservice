@@ -1,4 +1,7 @@
 //! End-to-end acceptance using loopback scripted nodes and an isolated PostgreSQL schema.
+#[path = "support/contract.rs"]
+mod contract;
+
 use alloy::consensus::Transaction;
 use alloy::consensus::transaction::SignerRecoverable;
 use alloy::eips::eip2718::Decodable2718;
@@ -272,12 +275,26 @@ async fn request(
         .header("Content-Type", "application/json")
         .body(body::Body::from(data.to_string()))?;
     let res = app.clone().oneshot(req).await?;
-    let status = res.status().as_u16();
-    let bytes = body::to_bytes(res.into_body(), 1024 * 1024).await?;
-    Ok((
-        status,
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
-    ))
+    let (parts, body) = res.into_parts();
+    let bytes = body::to_bytes(body, 1024 * 1024).await?;
+    let media = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .ok_or_eyre("missing content type")?
+        .to_str()?;
+    let value: Value = match media.split(';').next() {
+        Some("application/json") => serde_json::from_slice(&bytes)?,
+        Some("text/plain") => Value::String(std::str::from_utf8(&bytes)?.to_owned()),
+        _ => eyre::bail!("unexpected content type {media}"),
+    };
+    if parts.status == http::StatusCode::ACCEPTED {
+        let id = value["id"].as_str().ok_or_eyre("missing admission ID")?;
+        assert_eq!(
+            parts.headers[http::header::LOCATION].to_str()?,
+            format!("/transactions/{id}")
+        );
+    }
+    Ok((parts.status.as_u16(), value))
 }
 fn intent(network: &str, sender: primitives::Address) -> Value {
     json!({"network":network,"sender":sender,"to":primitives::Address::ZERO,"data":"0x","value":"1"})
@@ -522,6 +539,10 @@ async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre:
 
 #[tokio::test]
 async fn durable_two_network_workflow() -> eyre::Result<()> {
+    let spec = contract::document()?;
+    let submit = &spec["paths"]["/transactions"]["post"];
+    let lookup = &spec["paths"]["/transactions/{id}"]["get"]["responses"];
+    let status_media = &lookup["200"]["content"]["application/json"];
     let url = local_url()?;
     let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
     let admin = sqlx::PgPool::connect(&url).await?;
@@ -552,24 +573,56 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let lanes = load()?;
     let app = api::router(pool.clone(), lanes.clone()).await?;
 
+    let (code, missing) = request(
+        &app,
+        http::Method::GET,
+        &format!("/transactions/{}", uuid::Uuid::nil()),
+        "",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(code, 404);
+    contract::check(
+        &spec,
+        &lookup["404"]["content"]["application/json"],
+        &missing,
+    )?;
+
     check_backlog_admission(&pool, &app, b).await?;
     let (lost, duplicate) = tokio::try_join!(
         post(&app, "fill", intent("slow", a)),
         post(&app, "fill", intent("slow", a))
     )?;
     assert_eq!(lost, duplicate);
+    let transfer = intent("slow", a);
+    contract::check(
+        &spec,
+        &submit["requestBody"]["content"]["application/json"],
+        &transfer,
+    )?;
+    let (code, admission) =
+        request(&app, http::Method::POST, "/transactions", "fill", transfer).await?;
+    assert_eq!(code, 202);
+    contract::check(
+        &spec,
+        &submit["responses"]["202"]["content"]["application/json"],
+        &admission,
+    )?;
+    contract::check(&spec, status_media, &get(&app, &lost).await?)?;
     slow.lock().expect("healthy fixture").chain = 31338;
     assert!(worker::send_once(&pool, &lanes[0]).await.is_err());
     assert!(slow.lock().expect("healthy fixture").sends.is_empty());
     slow.lock().expect("healthy fixture").chain = 31337;
     let mut edited = intent("slow", a);
     edited["value"] = json!("2");
-    assert_eq!(
-        request(&app, http::Method::POST, "/transactions", "fill", edited)
-            .await?
-            .0,
-        409
-    );
+    let (code, conflict) =
+        request(&app, http::Method::POST, "/transactions", "fill", edited).await?;
+    assert_eq!(code, 409);
+    contract::check(
+        &spec,
+        &submit["responses"]["409"]["content"]["application/json"],
+        &conflict,
+    )?;
     worker::send_once(&pool, &lanes[0]).await?;
     assert_eq!(
         get(&app, &lost).await?["reason"],
@@ -610,7 +663,9 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         worker::observe_once(&pool, l).await?;
     }
     for path in [&lost, &second, &other, &fast1, &fast2] {
-        assert_eq!(get(&app, path).await?["stage"], "included");
+        let included = get(&app, path).await?;
+        assert_eq!(included["stage"], "included");
+        contract::check(&spec, status_media, &included)?;
     }
     assert_eq!(get(&app, &lost).await?["nonce"], "0");
     assert_eq!(get(&app, &second).await?["nonce"], "1");
@@ -649,6 +704,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     worker::observe_once(&pool, &lanes[0]).await?;
     worker::observe_once(&pool, &lanes[2]).await?;
     let final_result = get(&app, &lost).await?;
+    contract::check(&spec, status_media, &final_result)?;
     assert_eq!(final_result["finality"], "finalized");
     assert!(
         !final_result
@@ -656,7 +712,9 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
             .contains("private-fixture-extension")
     );
     assert_eq!(final_result["receipt"]["status"], "0x0");
-    assert_eq!(get(&app, &fast1).await?["receipt"]["status"], "0x1");
+    let success = get(&app, &fast1).await?;
+    assert_eq!(success["receipt"]["status"], "0x1");
+    contract::check(&spec, status_media, &success)?;
     assert_eq!(get(&app, &fast2).await?["finality"], "finalized");
     assert!(
         final_result["history"]
@@ -686,6 +744,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         fast.lock().expect("healthy fixture").height += 12;
     }
     let status = get(&app, &stuck).await?;
+    contract::check(&spec, status_media, &status)?;
     assert_eq!(status["stage"], "tracking");
     assert_eq!(status["active_sends"], false);
     assert_eq!(status["broadcast_calls"], 4);

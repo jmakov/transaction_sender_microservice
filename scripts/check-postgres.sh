@@ -93,4 +93,4 @@ fi
 [[ $output == *'rollback would discard chain quarantine'* ]]
 migrate migrate
 migrate status --exit-code
-cargo +stable nextest run --workspace --lib --test cli --test workflow
+cargo +stable nextest run --workspace --lib --test cli --test openapi --test workflow

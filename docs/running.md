@@ -6,7 +6,7 @@
 
 Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It exercises the migrations on empty PostgreSQL, upgrades a previously frozen lane, verifies that rolling back preserves its public revision, checks the guard against deleting request history, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
 
-With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo nextest run --workspace --lib --test cli --test workflow`. Each database-backed test creates its own schema. The same command runs the self-contained tests alongside the workflows.
+With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo nextest run --workspace --lib --test cli --test openapi --test workflow`. Each database-backed test creates its own schema. The same command runs the self-contained tests alongside the workflows.
 
 ## Start the HTTP service
 
@@ -41,6 +41,8 @@ Only the trusted solver should have local write access. RPC URLs, signing keys, 
 Startup requires the chain ID and sender address of every lane with unresolved requests or published finals. If startup reports `restore required sender lane`, restore that pair in `SENDER_NETWORKS` with its RPC and signer, then restart. A lane containing only refusals or expirations before broadcast can be omitted.
 
 ## Submit and retrieve a receipt
+
+See the [OpenAPI contract](openapi.yaml) for request headers, field formats, response codes and complete example responses.
 
 ```sh
 curl -i http://127.0.0.1:8080/transactions \
