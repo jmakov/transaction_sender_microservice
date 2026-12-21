@@ -24,6 +24,7 @@ pub async fn recover(
     pool: &sqlx::PgPool,
     id: uuid::Uuid,
     gas_limit: u64,
+    base_fee: u128,
 ) -> eyre::Result<Option<CommittedAttempt>> {
     let bytes: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT signed_bytes FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
@@ -32,19 +33,25 @@ pub async fn recover(
     .fetch_optional(pool)
     .await?;
     let Some(bytes) = bytes else { return Ok(None) };
-    if rpc::signed_envelope(&bytes)?.gas_limit() > gas_limit {
-        sqlx::query(
-            "UPDATE intents SET reason='waiting_for_gas_limit',revision=revision+1
+    let signed = rpc::signed_envelope(&bytes)?;
+    let reason = if signed.gas_limit() > gas_limit {
+        "waiting_for_gas_limit"
+    } else if signed.max_fee_per_gas() < base_fee {
+        "waiting_for_base_fee"
+    } else {
+        return Ok(Some(CommittedAttempt(id)));
+    };
+    sqlx::query(
+        "UPDATE intents SET reason=$2,revision=revision+1
             WHERE id=$1 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
-            AND reason IS DISTINCT FROM 'waiting_for_gas_limit'",
-        )
-        .bind(id)
-        .execute(pool)
-        .await?;
-        return Ok(None);
-    }
-    Ok(Some(CommittedAttempt(id)))
+            AND reason IS DISTINCT FROM 'finalized_nonce_consumed' AND reason IS DISTINCT FROM $2",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(None)
 }
 /// Acquires the lane before the request. RPC I/O occurs outside this critical section.
 pub async fn sign(

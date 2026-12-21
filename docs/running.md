@@ -53,7 +53,7 @@ Each chain/sender has two admission limits. `accepted`, `signed` and `tracking` 
 | GET result | Solver interpretation |
 |---|---|
 | `accepted` or `signed` | Durable request. Signing alone establishes no broadcast. |
-| `tracking` with `receipt: null` | A dispatch may have reached the node. Inspect `active_sends`, `reason` and `broadcast_calls`. With `finalized_nonce_consumed`, the account nonce has advanced. Dispatch stops and the native hold stays reserved while the sender seeks the receipt. |
+| `tracking` with `receipt: null` | A dispatch may have reached the node. Inspect `active_sends`, `reason` and `broadcast_calls`. With `waiting_for_base_fee`, the latest base fee exceeds the signed cap. The sender preserves call slots and resumes an eligible exact-byte retry if fees fall before the deadline. With `finalized_nonce_consumed`, the account nonce has advanced. Dispatch stops and the native hold stays reserved while the sender seeks the receipt. |
 | `included` | Provisional inclusion. Check receipt status and canonicality. Retractions and earlier block observations remain in `history`. |
 | `final` | Verified finalized ancestry and block membership. Receipt status `0x1` means EVM success, `0x0` means revert. The solver verifies business effects. |
 | `expired_before_broadcast` or `refused` | No dispatch claim committed. The request keeps its ID. A never-dispatched nonce can be reassigned. |

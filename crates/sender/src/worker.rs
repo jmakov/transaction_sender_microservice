@@ -389,7 +389,7 @@ async fn process_intent(
                 return Ok(());
             }
         }
-        claim(store::recover(pool, id, gas_limit).await?).await?
+        claim(store::recover(pool, id, gas_limit, latest.base_fee_per_gas.to()).await?).await?
     };
     if let Some(permit) = permit {
         permit.send(pool).await?;

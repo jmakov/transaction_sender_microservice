@@ -1281,6 +1281,38 @@ async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::
 }
 
 #[tokio::test]
+async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "fee-spike").await?;
+    for _ in 0..3 {
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.height += 2;
+            node.block_fee_override = Some((node.height, 30));
+        }
+        worker::send_once(&f.pool, &f.lane).await?;
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["broadcast_calls"], 1);
+        assert_eq!(view["reason"], "waiting_for_base_fee");
+    }
+    {
+        let mut node = f.node.lock().expect("fixture");
+        node.pool.clear();
+        // Equality at the cap is eligible for inclusion.
+        node.block_fee_override = Some((node.height, 12));
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["broadcast_calls"], 2);
+    {
+        let node = f.node.lock().expect("fixture");
+        assert_eq!(node.sends.len(), 2);
+        assert_eq!(node.sends[0], node.sends[1]);
+    }
+    f.close().await
+}
+
+#[tokio::test]
 async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "wrong-price", intent("slow", address(KEY_A)?)).await?;
