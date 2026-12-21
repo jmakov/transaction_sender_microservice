@@ -287,23 +287,29 @@ async fn validate(
     }
     store::observe(pool, l, id, r).await
 }
+/// Recheck published finals even when receipt RPCs stall or return no evidence.
+async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
+    let published: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM intents WHERE chain=$1 AND sender=$2 AND stage='final')",
+    )
+    .bind(l.chain.to_string())
+    .bind(l.address.to_string())
+    .fetch_one(pool)
+    .await?;
+    if published {
+        eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
+        let f = l.rpc.block("finalized").await?;
+        let nonce = l.rpc.pinned_nonce(l.address, f.at()).await?;
+        checkpoint(pool, l, &f, nonce).await?;
+    }
+    Ok(())
+}
+
 /// Publish provisional receipts before querying finality. A null result alone never retracts inclusion.
-pub async fn observe_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
+async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
     let rows=sqlx::query("SELECT id,body,hash,receipt FROM intents WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_all(pool).await?;
     if rows.is_empty() {
-        let published: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM intents WHERE chain=$1 AND sender=$2 AND stage='final')",
-        )
-        .bind(l.chain.to_string())
-        .bind(l.address.to_string())
-        .fetch_one(pool)
-        .await?;
-        if published {
-            eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
-            let f = l.rpc.block("finalized").await?;
-            checkpoint(pool, l, &f, l.rpc.pinned_nonce(l.address, f.at()).await?).await?;
-        }
         return Ok(());
     }
     eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
@@ -401,29 +407,38 @@ pub async fn observe_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result
     }
     Ok(())
 }
-/// Drive send and observation independently so an RPC ancestry walk cannot serialize both loops.
-pub async fn run(pool: sqlx::PgPool, lane: config::Lane) {
-    let drive = |send: bool| {
-        let pool = &pool;
-        let lane = &lane;
-        async move {
-            let poll_interval = time::Duration::from_millis(250);
-            let mut delay = poll_interval;
-            loop {
-                let result = if send {
-                    send_once(pool, lane).await
-                } else {
-                    observe_once(pool, lane).await
-                };
-                if result.is_err() {
-                    tracing::warn!(chain=lane.chain,sender=%lane.address,send,event="lane.pass_incomplete");
-                    delay = (delay * 2).min(time::Duration::from_secs(5));
-                } else {
-                    delay = poll_interval;
-                }
-                tokio::time::sleep(delay).await;
-            }
+/// Run both observation passes once, including the audit of previously published finals.
+pub async fn observe_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
+    let receipts = observe_receipts_once(pool, l).await;
+    let audit = audit_finalized_once(pool, l).await;
+    receipts.and(audit)
+}
+
+async fn poll<F: Future<Output = eyre::Result<()>>>(
+    lane: &config::Lane,
+    worker: &'static str,
+    mut pass: impl FnMut() -> F,
+) {
+    let interval = time::Duration::from_millis(250);
+    let mut delay = interval;
+    loop {
+        if pass().await.is_err() {
+            tracing::warn!(chain=lane.chain,sender=%lane.address,worker,event="lane.pass_incomplete");
+            delay = (delay * 2).min(time::Duration::from_secs(5));
+        } else {
+            delay = interval;
         }
-    };
-    tokio::join!(drive(true), drive(false));
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// Each pass has its own cadence and RPC error backoff.
+pub async fn run(pool: sqlx::PgPool, lane: config::Lane) {
+    tokio::join!(
+        poll(&lane, "send", || send_once(&pool, &lane)),
+        poll(&lane, "receipts", || observe_receipts_once(&pool, &lane)),
+        poll(&lane, "finalized_history", || audit_finalized_once(
+            &pool, &lane
+        )),
+    );
 }

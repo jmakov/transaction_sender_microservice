@@ -1,4 +1,4 @@
-//! Run the HTTP API and the two independent worker loops for each configured lane.
+//! Run the HTTP API and each lane's send, receipt and finalized-history workers.
 use eyre::WrapErr;
 use sqlx::Connection;
 use std::{env, net, time};

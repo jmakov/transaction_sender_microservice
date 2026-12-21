@@ -375,6 +375,71 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let intent = intent("slow", address(KEY_A)?);
+    let finalized = post(&f.app, "finalized", intent.clone()).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut node = f.node.lock().expect("healthy fixture");
+        node.mine();
+        node.finalized = node.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &finalized).await?["stage"], "final");
+
+    let pending = post(&f.app, "exhausted", intent).await?;
+    for _ in 0..4 {
+        f.node.lock().expect("healthy fixture").height += 2;
+        worker::send_once(&f.pool, &f.lane).await?;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let exhausted = get(&f.app, &pending).await?;
+    assert_eq!(exhausted["stage"], "tracking");
+    assert_eq!(exhausted["receipt"], Value::Null);
+    assert_eq!(exhausted["broadcast_calls"], 4);
+    assert_eq!(exhausted["active_sends"], false);
+
+    // Wait for the real supervisor's committed transition. The client makes no further POSTs.
+    let mut listener = sqlx::postgres::PgListener::connect_with(&f.pool).await?;
+    listener.listen(&f.schema).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION notify_disputed() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_notify(TG_TABLE_SCHEMA, NEW.id::text); RETURN NEW; END $$;
+        CREATE TRIGGER notify_disputed AFTER UPDATE OF stage ON intents FOR EACH ROW
+            WHEN (OLD.stage='final' AND NEW.stage='disputed') EXECUTE FUNCTION notify_disputed()",
+    )
+    .execute(&f.pool)
+    .await?;
+    {
+        let mut node = f.node.lock().expect("healthy fixture");
+        node.branched_at = node.finalized;
+        node.branch += 1;
+    }
+    let supervisor = tokio::spawn(worker::run(f.pool.clone(), f.lane.clone()));
+    let notified = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
+    supervisor.abort();
+    assert!(supervisor.await.is_err_and(|e| e.is_cancelled()));
+    drop(listener);
+    let view = get(&f.app, &finalized).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(
+        notified??.payload(),
+        view["id"].as_str().ok_or_eyre("missing ID")?
+    );
+    assert_eq!(view["reason"], "finalized_history_conflict");
+    assert_eq!(view["finality"], "unconfirmed");
+    assert_eq!(view["canonicality"], "unknown");
+    assert_eq!(view["lane_frozen"], true);
+    let still_pending = get(&f.app, &pending).await?;
+    assert_eq!(still_pending["stage"], "tracking");
+    assert_eq!(still_pending["receipt"], Value::Null);
+    assert_eq!(still_pending["broadcast_calls"], 4);
+    assert_eq!(f.node.lock().expect("healthy fixture").sends.len(), 5);
+    f.close().await
+}
+
+#[tokio::test]
 async fn durable_two_network_workflow() -> eyre::Result<()> {
     let url = local_url()?;
     let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
