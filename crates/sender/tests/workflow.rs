@@ -44,6 +44,8 @@ struct Node {
     branched_at: u64,
     lost_reply: bool,
     hide_receipts: bool,
+    receipt_unavailable: bool,
+    balance_unavailable: bool,
     revert: bool,
     sends: Vec<primitives::Bytes>,
     pool: collections::BTreeMap<(primitives::Address, u64), primitives::B256>,
@@ -68,6 +70,8 @@ impl Node {
             branched_at: u64::MAX,
             lost_reply: true,
             hide_receipts: false,
+            receipt_unavailable: false,
+            balance_unavailable: false,
             revert: false,
             sends: vec![],
             pool: Default::default(),
@@ -93,6 +97,7 @@ impl Node {
             .map_or(5, |(_, fee)| fee);
         json!({"number":format!("{n:#x}"),"hash":self.hash(n),
         "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":format!("{base_fee:#x}"),"gasLimit":format!("{:#x}",self.gas_limit),
+        "gasUsed":format!("{:#x}", self.mined.iter().filter(|(h,..)| *h == n).count() * 21_000),
         "transactions":self.mined.iter().filter(|(h,..)|*h==n).map(|t|t.3).collect::<Vec<_>>()})
     }
     fn mine(&mut self) {
@@ -199,6 +204,14 @@ async fn rpc(
     axum::Json(req): axum::Json<Value>,
 ) -> (http::StatusCode, axum::Json<Value>) {
     let mut node = node.lock().expect("fixture lock should be healthy");
+    if (req["method"] == "eth_getTransactionReceipt" && node.receipt_unavailable)
+        || (req["method"] == "eth_getBalance" && node.balance_unavailable)
+    {
+        return (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(Value::Null),
+        );
+    }
     let result = node.execute(&req).expect("fixture should accept valid RPC");
     if req["method"] == "eth_sendRawTransaction" && std::mem::take(&mut node.lost_reply) {
         return (http::StatusCode::BAD_GATEWAY, axum::Json(Value::Null));
@@ -652,7 +665,12 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     // At this finalized checkpoint a single wei prevents two concurrent native holds.
     // 25,200 gas * 12 wei/gas + 1 wei value + ceil(101 * 1.25) wei surcharge.
     let one_hold = 302_528;
-    fast.lock().expect("healthy fixture").balance_wei = 2 * one_hold - 1;
+    {
+        let mut node = fast.lock().expect("healthy fixture");
+        node.height += 1;
+        node.finalized = node.height;
+        node.balance_wei = 2 * one_hold - 1;
+    }
     let first = post(&app, "hold_a", intent("fast", b)).await?;
     let second = post(&app, "hold_b", intent("fast", b)).await?;
     worker::send_once(&pool, &lanes[3]).await?;
@@ -1268,6 +1286,343 @@ async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
     worker::send_once(&f.pool, &f.lane).await?;
     Ok(path)
+}
+
+#[tokio::test]
+async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "move").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let a = get(&f.app, &path).await?;
+    let b_hash = {
+        let mut n = f.node.lock().expect("fixture");
+        let (_, sender, nonce, hash) = n.mined.pop().expect("transaction in A");
+        n.branched_at = 2;
+        n.branch += 1;
+        n.height = 4;
+        n.mined.push((3, sender, nonce, hash));
+        n.missing_parent = Some(3);
+        n.hash(3)
+    };
+    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    let partial = get(&f.app, &path).await?;
+    assert_eq!(partial["receipt"], a["receipt"]);
+    assert!(
+        partial["history"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|e| e["receipt"]["blockHash"] == json!(b_hash))
+    );
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.missing_parent = None;
+        n.hide_receipts = true;
+        n.finalized = n.height;
+    }
+    for _ in 0..3 {
+        worker::observe_once(&f.pool, &f.lane).await?;
+    }
+    let view = get(&f.app, &path).await?;
+    f.close().await?;
+    assert_eq!(
+        (view["stage"].clone(), view["receipt"]["blockHash"].clone()),
+        (json!("final"), json!(b_hash))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn finalized_balance_cannot_increase_at_the_same_hash() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").balance_wei = 400_000;
+    let first = submit_and_send(&f, "first").await?;
+    assert_eq!(get(&f.app, &first).await?["broadcast_calls"], 1);
+    let hash = f.node.lock().expect("fixture").hash(1);
+    f.node.lock().expect("fixture").balance_wei = 1_000_000;
+    let second = submit_and_send(&f, "second").await?;
+    let view = get(&f.app, &second).await?;
+    assert_eq!(f.node.lock().expect("fixture").hash(1), hash);
+    let held: String = sqlx::query_scalar("SELECT sum(native_hold)::text FROM intents WHERE owned")
+        .fetch_one(&f.pool)
+        .await?;
+    let history = get(&f.app, &first).await?["history"].clone();
+    assert!(
+        history
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|e| e["previous"]["balance_wei"] == "400000"
+                && e["reported"]["balance_wei"] == "1000000")
+    );
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(view["nonce"], Value::Null);
+    assert_eq!(held, "302401");
+    assert_eq!(view["broadcast_calls"], 0);
+    f.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_final_conflict_remains_disputed() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "old-final").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["stage"], "final");
+    sqlx::query("UPDATE observations SET evidence=evidence-'base_fee_per_gas' WHERE evidence ? 'base_fee_per_gas'").execute(&f.pool).await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_fee");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = 2;
+        n.branch += 1;
+        n.mined.clear();
+        n.height += 1;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&app, &path).await?;
+    f.close().await?;
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(
+        view["stage"], "disputed",
+        "reason {}, canonicality {}",
+        view["reason"], view["canonicality"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adding_matching_optional_type_keeps_the_lane_open() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "type").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    let mut r = view["receipt"].clone();
+    assert!(r.get("type").is_none());
+    r["type"] = json!("0x2");
+    f.node.lock().expect("fixture").returned_receipt = Some(r);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let enriched = get(&f.app, &path).await?;
+    f.node.lock().expect("fixture").returned_receipt = None;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(enriched["revision"], view["revision"]);
+    f.close().await?;
+    assert_eq!(view["lane_frozen"], false);
+    assert_eq!(view["receipt"]["type"], "0x2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn consumed_finalized_nonce_does_not_consume_retry_budget() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "consumed").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.height += 1;
+        n.finalized = n.height;
+        n.hide_receipts = true;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    let checkpoint: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
+        .fetch_one(&f.pool)
+        .await?;
+    let sends = f.node.lock().expect("fixture").sends.len();
+    f.close().await?;
+    assert_eq!(checkpoint, "1");
+    assert_eq!(sends, 1);
+    assert_eq!(view["broadcast_calls"], 1);
+    assert_eq!(view["active_sends"], false);
+    assert_eq!(view["reason"], "finalized_nonce_consumed");
+    assert_eq!(view["stage"], "tracking");
+    assert_eq!(view["receipt"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn finalized_audit_reconciles_advancing_nonce_without_new_sends() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_send(&f, "owned-zero").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        let own = address(KEY_A)?;
+        n.mined.push((2, own, 1, primitives::B256::repeat_byte(11)));
+        n.finalized = n.height;
+    }
+    for _ in 0..2 {
+        worker::observe_once(&f.pool, &f.lane).await?;
+    }
+    let view = get(&f.app, &path).await?;
+    let checkpoint: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
+        .fetch_one(&f.pool)
+        .await?;
+    f.close().await?;
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(checkpoint, "0");
+    assert_ne!(view["stage"], "final");
+    assert!(
+        view["history"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|e| e["dispute"] == "unexplained_nonce" && e["lower"] == 0 && e["upper"] == 2)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_receipt_progresses_during_receipt_only_outage() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "partial-outage").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["canonicality"], "canonical");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.finalized = n.height;
+        n.receipt_unavailable = true;
+    }
+    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    let view = get(&f.app, &path).await?;
+    // The final receipt no longer needs a receipt lookup. Checkpoint audits continue.
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let nonce: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
+        .fetch_one(&f.pool)
+        .await?;
+    f.close().await?;
+    assert_eq!(view["stage"], "final", "finalized nonce {nonce}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "block-gas").await?;
+    let sent = get(&f.app, &path).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+        let mut r = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        assert_eq!(r["transactionIndex"], "0x0");
+        assert_eq!(r["gasUsed"], "0x5208");
+        assert_eq!(n.gas_limit, 2_000_000);
+        r["cumulativeGasUsed"] = json!(format!("{:#x}", 2_000_001));
+        n.returned_receipt = Some(r);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let v = get(&f.app, &path).await?;
+    f.close().await?;
+    assert_eq!(
+        v["stage"], "disputed",
+        "published cumulative {}, lane frozen {}",
+        v["receipt"]["cumulativeGasUsed"], v["lane_frozen"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "second-in-block").await?;
+    let sent = get(&f.app, &path).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mined
+            .push((2, address(KEY_B)?, 0, primitives::B256::repeat_byte(21)));
+        n.mine();
+        n.finalized = n.height;
+        let mut r = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        assert_eq!(r["transactionIndex"], "0x1");
+        assert_eq!(r["cumulativeGasUsed"], "0xa410");
+        r["cumulativeGasUsed"] = json!("0xa411");
+        n.returned_receipt = Some(r);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "receipt_gas_conflict");
+    f.close().await
+}
+
+#[tokio::test]
+async fn missing_legacy_gas_proof_waits_for_the_published_final_block() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "old-gas").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    sqlx::query(
+        "UPDATE observations SET evidence=evidence-'block_gas_used'-'block_gas_limit'
+        WHERE evidence->>'finality'='finalized'",
+    )
+    .execute(&f.pool)
+    .await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_gas");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.finalized = 1;
+        n.hide_receipts = true;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_gas");
+    f.node.lock().expect("fixture").finalized = 2;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&app, &path).await?["stage"], "final");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = 2;
+        n.branch += 1;
+        n.balance_unavailable = true;
+    }
+    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    assert_eq!(
+        get(&app, &path).await?["reason"],
+        "finalized_history_conflict"
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn two_inclusions_on_one_branch_dispute_the_same_attempt() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "duplicate-on-branch").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let mut second = get(&f.app, &path).await?["receipt"].clone();
+    {
+        let mut n = f.node.lock().expect("fixture");
+        let (_, sender, nonce, hash) = n.mined[0];
+        n.height = 3;
+        n.mined.push((3, sender, nonce, hash));
+        second["blockHash"] = json!(n.hash(3));
+        second["blockNumber"] = json!("0x3");
+        n.returned_receipt = Some(second);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "block_membership_conflict");
+    f.close().await
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ async fn checkpoint(
     l: &config::Lane,
     f: &rpc::Block,
     nonce: u64,
+    balance: Option<primitives::U256>,
 ) -> eyre::Result<Option<serde_json::Value>> {
     let previous: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT checkpoint FROM sender_lanes WHERE chain=$1 AND sender=$2")
@@ -21,6 +22,7 @@ async fn checkpoint(
             .bind(l.address.to_string())
             .fetch_one(pool)
             .await?;
+    let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
     let mut contradiction = false;
     if let Some(old) = &previous {
         let height: u64 = serde_json::from_value(old["height"].clone())?;
@@ -30,7 +32,12 @@ async fn checkpoint(
         let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
         contradiction = json!(ancestor.hash) != old["hash"]
             || nonce < previous_nonce
-            || (f.height() == height && nonce != previous_nonce);
+            || (f.height() == height
+                && (nonce != previous_nonce
+                    || (balance.is_some()
+                        && old
+                            .get("balance_wei")
+                            .is_some_and(|v| v != &reported["balance_wei"]))));
     }
     let mut tx = pool.begin().await?;
     let row = store::lock_lane(&mut tx, l).await?;
@@ -40,23 +47,27 @@ async fn checkpoint(
     if contradiction {
         let frozen: bool = row.try_get("frozen")?;
         let affected = sqlx::query(
-            "WITH affected AS (
-                UPDATE intents SET revision=revision+1,
-                    stage=CASE WHEN stage='final' THEN 'disputed' ELSE stage END,
-                    reason=CASE WHEN stage='final' THEN 'finalized_history_conflict' ELSE reason END,
-                    canonicality=CASE WHEN stage='final' THEN 'unknown' ELSE canonicality END,
-                    finality=CASE WHEN stage='final' THEN 'unconfirmed' ELSE finality END
-                WHERE chain=$1 AND sender=$2 AND (stage='final' OR (owned AND NOT $6))
-                RETURNING id)
+            "WITH owners AS (
+                SELECT i.id, i.stage='final' OR EXISTS (
+                    SELECT FROM observations o WHERE o.request_id=i.id AND o.evidence->>'finality'='finalized'
+                ) AS published_final FROM intents i WHERE chain=$1 AND sender=$2 AND owned
+            ), affected AS (
+                UPDATE intents i SET revision=revision+1,
+                    stage=CASE WHEN published_final THEN 'disputed' ELSE stage END,
+                    reason=CASE WHEN published_final THEN 'finalized_history_conflict' ELSE reason END,
+                    canonicality=CASE WHEN published_final THEN 'unknown' ELSE canonicality END,
+                    finality=CASE WHEN published_final THEN 'unconfirmed' ELSE finality END
+                FROM owners WHERE i.id=owners.id AND (NOT $5 OR (published_final AND i.stage<>'disputed'))
+                RETURNING i.id)
              INSERT INTO observations(request_id,evidence) SELECT id,jsonb_build_object(
-            'dispute','finalized_history_conflict','previous',$3::jsonb,'reported_hash',$4::text,'reported_nonce',$5::text)
+            'dispute','finalized_history_conflict','previous',$3::jsonb,'reported',$4::jsonb,
+            'reported_hash',$4::jsonb->>'hash','reported_nonce',$4::jsonb->>'nonce')
             FROM affected",
         )
         .bind(l.chain.to_string())
         .bind(l.address.to_string())
         .bind(&previous)
-        .bind(f.hash.to_string())
-        .bind(nonce.to_string())
+        .bind(&reported)
         .bind(frozen)
         .execute(&mut *tx)
         .await?.rows_affected();
@@ -75,17 +86,124 @@ async fn checkpoint(
     if row.try_get::<bool, _>("frozen")? {
         return Ok(None);
     }
-    let checkpoint = json!({"height":f.height(),"hash":f.hash,"nonce":nonce});
-    if previous.as_ref() != Some(&checkpoint) {
+    if let Some(start) = row.try_get::<Option<String>, _>("start_nonce")? {
+        let lower = match &previous {
+            // Older checkpoints did not verify ownership when the independent audit advanced.
+            Some(old) if old.get("balance_wei").is_some() => {
+                serde_json::from_value(old["nonce"].clone())?
+            }
+            _ => start.parse::<u64>()?,
+        };
+        if !owned_interval(&mut tx, l, lower, nonce).await? {
+            freeze_unexplained(&mut tx, l, lower, nonce, &reported).await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+    }
+    // Even when balance RPC fails, ancestry and nonce evidence can still prove a dispute.
+    if balance.is_none() {
+        return Ok(None);
+    }
+    if previous.as_ref() != Some(&reported) {
         sqlx::query("UPDATE sender_lanes SET checkpoint=$3 WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string())
             .bind(l.address.to_string())
-            .bind(&checkpoint)
+            .bind(&reported)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "UPDATE intents SET reason='finalized_nonce_consumed',revision=revision+1
+            WHERE chain=$1 AND sender=$2 AND stage='tracking' AND nonce<$3::text::numeric
+            AND reason IS DISTINCT FROM 'finalized_nonce_consumed'",
+        )
+        .bind(l.chain.to_string())
+        .bind(l.address.to_string())
+        .bind(nonce.to_string())
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
-    Ok(Some(checkpoint))
+    Ok(Some(reported))
+}
+
+/// The unique owned nonce index makes a count sufficient for a contiguous interval.
+async fn owned_interval(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lane: &config::Lane,
+    lower: u64,
+    upper: u64,
+) -> eyre::Result<bool> {
+    if lower == upper {
+        return Ok(true);
+    }
+    let known: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM intents WHERE chain=$1 AND sender=$2 AND owned AND calls>0
+         AND nonce >= $3::text::numeric AND nonce < $4::text::numeric",
+    )
+    .bind(lane.chain.to_string())
+    .bind(lane.address.to_string())
+    .bind(lower.to_string())
+    .bind(upper.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(upper.checked_sub(lower) == Some(u64::try_from(known)?))
+}
+
+async fn freeze_unexplained(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lane: &config::Lane,
+    lower: u64,
+    upper: u64,
+    checkpoint: &serde_json::Value,
+) -> eyre::Result<()> {
+    sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
+        .bind(lane.chain.to_string())
+        .bind(lane.address.to_string())
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "WITH affected AS (UPDATE intents SET revision=revision+1,
+        reason=CASE WHEN stage='accepted' THEN 'unexplained_nonce' ELSE reason END
+        WHERE chain=$1 AND sender=$2 AND (stage='accepted' OR owned) RETURNING id)
+        INSERT INTO observations(request_id,evidence) SELECT id,$3 FROM affected",
+    )
+    .bind(lane.chain.to_string())
+    .bind(lane.address.to_string())
+    .bind(
+        json!({"dispute":"unexplained_nonce","lower":lower,"upper":upper,"checkpoint":checkpoint}),
+    )
+    .execute(&mut **tx)
+    .await?;
+    tracing::error!(chain=lane.chain,sender=%lane.address,event="lane.unexplained_nonce");
+    Ok(())
+}
+
+async fn finalized_balance(
+    lane: &config::Lane,
+    block: &rpc::Block,
+) -> eyre::Result<primitives::U256> {
+    Ok(lane
+        .rpc
+        .call("eth_getBalance", json!([lane.address, block.at()]))
+        .await?)
+}
+
+async fn audit_checkpoint(
+    pool: &sqlx::PgPool,
+    lane: &config::Lane,
+    block: &rpc::Block,
+) -> eyre::Result<bool> {
+    let (nonce, balance) = tokio::join!(
+        lane.rpc.pinned_nonce(lane.address, block.at()),
+        finalized_balance(lane, block)
+    );
+    let balance_value = match &balance {
+        Ok(value) => Some(*value),
+        Err(_) => None,
+    };
+    let verified = checkpoint(pool, lane, block, nonce?, balance_value).await?;
+    balance?;
+    Ok(verified.is_some())
 }
 
 /// Reconcile the dedicated EOA with a hash-pinned finalized balance and nonce checkpoint.
@@ -98,19 +216,13 @@ async fn funds(
     if !l.rpc.verifies_send_branch(l.chain, latest, &f).await? {
         return Ok(None);
     }
-    let (nonce, pending, mined, balance) = tokio::try_join!(
+    let (nonce, balance, pending, mined) = tokio::try_join!(
         l.rpc.pinned_nonce(l.address, f.at()),
+        finalized_balance(l, &f),
         l.rpc.pinned_nonce(l.address, json!("pending")),
-        l.rpc.pinned_nonce(l.address, latest.at()),
-        async {
-            Ok::<_, eyre::Report>(
-                l.rpc
-                    .call::<primitives::U256>("eth_getBalance", json!([l.address, f.at()]))
-                    .await?,
-            )
-        }
+        l.rpc.pinned_nonce(l.address, latest.at())
     )?;
-    let Some(checkpoint) = checkpoint(pool, l, &f, nonce).await? else {
+    let Some(checkpoint) = checkpoint(pool, l, &f, nonce, Some(balance)).await? else {
         return Ok(None);
     };
     let mut tx = pool.begin().await?;
@@ -130,26 +242,9 @@ async fn funds(
         .map(|s| s.parse::<u64>())
         .transpose()?
         .unwrap_or(nonce);
-    let known: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM intents WHERE chain=$1 AND sender=$2 AND owned AND calls>0
-        AND nonce >= $3::text::numeric AND nonce < $4::text::numeric",
-    )
-    .bind(l.chain.to_string())
-    .bind(l.address.to_string())
-    .bind(start.to_string())
-    .bind(pending.to_string())
-    .fetch_one(&mut *tx)
-    .await?;
-    if pending.checked_sub(start) != Some(u64::try_from(known)?) {
-        sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
-            .bind(l.chain.to_string())
-            .bind(l.address.to_string())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("UPDATE intents SET reason='unexplained_nonce',revision=revision+1 WHERE chain=$1 AND sender=$2
-            AND stage='accepted' AND reason IS DISTINCT FROM 'unexplained_nonce'").bind(l.chain.to_string()).bind(l.address.to_string()).execute(&mut *tx).await?;
+    if !owned_interval(&mut tx, l, start, pending).await? {
+        freeze_unexplained(&mut tx, l, start, pending, &checkpoint).await?;
         tx.commit().await?;
-        tracing::error!(chain=l.chain,sender=%l.address,event="lane.unexplained_nonce");
         return Ok(None);
     }
     sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2 AND start_nonce IS NULL")
@@ -166,6 +261,8 @@ async fn funds(
 pub async fn send_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
     store::expire(pool, l).await?;
     let rows=sqlx::query("SELECT id,stage,body,hash,calls FROM intents WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
+        AND NOT EXISTS (SELECT FROM sender_lanes l WHERE (l.chain,l.sender)=(intents.chain,intents.sender)
+           AND intents.nonce<(l.checkpoint->>'nonce')::numeric)
         AND calls<call_limit AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY cutoff_ms,id")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_all(pool).await?;
     if rows.is_empty() {
@@ -202,11 +299,7 @@ async fn process_intent(
     let id: uuid::Uuid = row.try_get("id")?;
     let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
     let claim = async |attempt: Option<store::CommittedAttempt>| match attempt {
-        Some(attempt) => {
-            attempt
-                .claim(pool, lane, latest.height(), funds.finalized_nonce)
-                .await
-        }
+        Some(attempt) => attempt.claim(pool, lane, latest.height()).await,
         None => Ok(None),
     };
     let gas_limit = lane.transaction_gas_limit.min(latest.gas_limit.to());
@@ -318,7 +411,8 @@ async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Re
     let audit_required: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM sender_lanes l JOIN intents i USING(chain,sender)
         WHERE chain=$1 AND sender=$2 AND l.checkpoint IS NOT NULL
-          AND (i.stage='final' OR (i.owned AND NOT l.frozen)))",
+          AND (i.stage='final' OR (i.stage='included' AND i.reason IN ('rechecking_block_fee','rechecking_block_gas'))
+              OR (i.owned AND NOT l.frozen)))",
     )
     .bind(l.chain.to_string())
     .bind(l.address.to_string())
@@ -327,15 +421,17 @@ async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Re
     if audit_required {
         eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
         let f = l.rpc.block("finalized").await?;
-        let nonce = l.rpc.pinned_nonce(l.address, f.at()).await?;
-        checkpoint(pool, l, &f, nonce).await?;
+        audit_checkpoint(pool, l, &f).await?;
     }
     Ok(())
 }
 
 /// Publish provisional receipts before querying finality. A null result alone never retracts inclusion.
 async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
-    let rows=sqlx::query("SELECT id,body,hash,receipt FROM intents WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')")
+    let rows=sqlx::query("SELECT id,body,hash,ARRAY(
+         SELECT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id AND o.evidence ? 'receipt'
+         UNION SELECT i.receipt WHERE i.receipt IS NOT NULL) AS candidates
+         FROM intents i WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_all(pool).await?;
     if rows.is_empty() {
         return Ok(());
@@ -346,22 +442,19 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
             let id: uuid::Uuid = row.try_get("id")?;
             let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
             let hash = row.try_get::<String, _>("hash")?.parse()?;
-            let saved: Option<rpc::Receipt> = row
-                .try_get::<Option<serde_json::Value>, _>("receipt")?
-                .map(serde_json::from_value)
-                .transpose()?;
-            let current = fetch_receipt(l, hash).await?;
-            if let Some(r) = &current
-                && !validate(pool, id, &intent, hash, r).await?
-            {
-                return Ok((id, None, None));
-            }
-            let previous = saved.filter(|old| {
-                current
-                    .as_ref()
-                    .is_none_or(|new| new.block_hash != old.block_hash)
-            });
-            Ok::<_, eyre::Report>((id, previous, current))
+            let mut candidates: Vec<serde_json::Value> = row.try_get("candidates")?;
+            let error = match fetch_receipt(l, hash).await {
+                Ok(Some(receipt)) => {
+                    if !validate(pool, id, &intent, hash, &receipt).await? {
+                        return Ok((id, Vec::new(), None));
+                    }
+                    candidates.push(serde_json::to_value(receipt)?);
+                    None
+                }
+                Ok(None) => None,
+                Err(error) => Some(error),
+            };
+            Ok::<_, eyre::Report>((id, store::candidates(pool, id, candidates).await?, error))
         })
         .buffer_unordered(16)
         .collect::<Vec<_>>()
@@ -370,8 +463,13 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
     let mut error = None;
     for entry in observations {
         match entry {
-            Ok((id, previous, current)) => {
-                receipts.extend(previous.into_iter().chain(current).map(|r| (id, r)));
+            Ok((id, candidates, receipt_error)) => {
+                if receipt_error.is_some() {
+                    error = receipt_error;
+                }
+                if !candidates.is_empty() {
+                    receipts.push((id, candidates));
+                }
             }
             Err(e) => error = Some(e),
         }
@@ -382,7 +480,11 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
         let finalized = l.rpc.block("finalized").await;
         let mut blocks: collections::BTreeMap<_, _> = receipts
             .iter()
-            .map(|(_, r)| (r.block_number.to::<u64>(), None))
+            .flat_map(|(_, candidates)| {
+                candidates
+                    .iter()
+                    .map(|r| (r.block_number.to::<u64>(), None))
+            })
             .collect();
         if let Ok(f) = &finalized {
             blocks.insert(f.height(), None);
@@ -395,23 +497,37 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
             if parent.hash != f.hash {
                 return Err(eyre::eyre!("latest and finalized branches disagree"));
             }
-            if checkpoint(pool, l, f, l.rpc.pinned_nonce(l.address, f.at()).await?)
-                .await?
-                .is_some()
-            {
-                verified = Some(f)
+            match audit_checkpoint(pool, l, f).await {
+                Ok(true) => verified = Some(f),
+                Ok(false) => {}
+                Err(e) => error = Some(e),
             }
         }
-        for (id, r) in receipts {
-            let Some(Some(block)) = blocks.get(&r.block_number.to::<u64>()) else {
+        'requests: for (id, candidates) in receipts {
+            // Withdraw orphans first. At most one candidate may be on this branch.
+            let mut inclusion: Option<(&rpc::Receipt, &rpc::Block)> = None;
+            for receipt in &candidates {
+                let Some(Some(block)) = blocks.get(&receipt.block_number.to::<u64>()) else {
+                    continue;
+                };
+                if block.hash != receipt.block_hash {
+                    store::assess(pool, l, id, receipt, block, false, latest_hash).await?;
+                } else if let Some((other, _)) = inclusion {
+                    store::dispute(pool, id,
+                        json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
+                        "block_membership_conflict").await?;
+                    continue 'requests;
+                } else {
+                    inclusion = Some((receipt, block));
+                }
+            }
+            let Some((r, block)) = inclusion else {
                 continue;
             };
-            let canonical = block.hash == r.block_hash;
-            if canonical
-                && usize::try_from(r.transaction_index.to::<u64>())
-                    .ok()
-                    .and_then(|i| block.transactions.get(i))
-                    != Some(&r.transaction_hash)
+            if usize::try_from(r.transaction_index.to::<u64>())
+                .ok()
+                .and_then(|i| block.transactions.get(i))
+                != Some(&r.transaction_hash)
             {
                 store::dispute(
                     pool,
@@ -423,13 +539,13 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 continue;
             }
             let final_anchor = verified
-                .filter(|f| canonical && f.height() >= r.block_number.to())
+                .filter(|f| f.height() >= r.block_number.to())
                 .map(|f| f.hash);
             store::assess(
                 pool,
                 l,
                 id,
-                &r,
+                r,
                 block,
                 final_anchor.is_some(),
                 final_anchor.unwrap_or(latest_hash),

@@ -180,6 +180,7 @@ pub(crate) struct Block {
     pub number: primitives::U64,
     pub base_fee_per_gas: primitives::U128,
     pub gas_limit: primitives::U64,
+    pub gas_used: primitives::U64,
     pub transactions: Vec<primitives::B256>,
 }
 impl Block {
@@ -246,7 +247,12 @@ impl Receipt {
             && self.gas_used.to::<u64>() <= tx.gas_limit()
             && !self.gas_used.is_zero()
             && self.gas_used <= self.cumulative_gas_used
+            && (!self.transaction_index.is_zero() || self.gas_used == self.cumulative_gas_used)
             && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas()
+    }
+
+    pub fn fits_block_gas(&self, used: primitives::U64, limit: primitives::U64) -> bool {
+        self.cumulative_gas_used <= used && used <= limit
     }
 
     pub fn matches_block_fee(&self, tx: &consensus::TxEnvelope, base: primitives::U128) -> bool {
