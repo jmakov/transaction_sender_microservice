@@ -1,9 +1,7 @@
 //! Estimate new intents and reconcile eligible attempts before claiming a dispatch.
 use super::{checkpoint, receipts};
 use crate::{config, model, rpc, store};
-use alloy::primitives;
 use futures_util::{StreamExt, stream};
-use serde_json::json;
 use sqlx::Row;
 
 /// Run one bounded pass. Transport failures preserve ownership, budget and stored bytes.
@@ -64,14 +62,8 @@ async fn process_intent(
     };
     let gas_limit = lane.transaction_gas_limit.min(latest.gas_limit.to());
     let permit = if row.try_get::<String, _>("stage")? == "accepted" {
-        let params =
-            json!([{"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data}]);
-        let gas = match lane
-            .rpc
-            .call::<primitives::U64>("eth_estimateGas", params)
-            .await
-        {
-            Ok(gas) => gas.to(),
+        let gas = match lane.rpc.estimate_gas(&intent).await {
+            Ok(gas) => gas,
             Err(rpc::Error::Refused(3)) => {
                 return refuse_preflight(pool, id, "preflight_revert").await;
             }
@@ -80,11 +72,8 @@ async fn process_intent(
         if model::Quote::padded_gas(gas) > u128::from(gas_limit) {
             return refuse_preflight(pool, id, "gas_limit_exceeded").await;
         }
-        let tip = lane
-            .rpc
-            .call::<primitives::U128>("eth_maxPriorityFeePerGas", json!([]))
-            .await?;
-        let quote = model::Quote::new(gas, latest.base_fee_per_gas.to(), tip.to())?;
+        let tip = lane.rpc.priority_fee().await?;
+        let quote = model::Quote::new(gas, latest.base_fee_per_gas.to(), tip)?;
         let _turn = allocation.lock().await;
         claim(store::sign(pool, lane, id, &intent, &quote, funds).await?).await?
     } else {

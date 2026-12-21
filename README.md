@@ -10,6 +10,8 @@ Run one sender instance per database. Supply the PostgreSQL URL with `--database
 
 Run `cargo nextest run` from this directory for the self-contained tests. These cover request validation, fee calculations, transaction signing, receipt log validation and OpenAPI examples.
 
+Run `cargo +nightly test --doc --workspace` separately to check the Rust compiler diagnostics for illegal transitions. The [RPC tests](crates/sender/src/rpc.rs) compile against the same private modules as the workers. Only the transport selects RPC methods. A broadcast takes a single-use dispatch permit that binds the endpoint, signed bytes and deadline.
+
 For the HTTP-to-final-receipt acceptance suite, use Rust stable, cargo-nextest and Podman.
 
 ```sh

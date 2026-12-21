@@ -334,19 +334,20 @@ impl CommittedAttempt {
         }))
     }
 }
-impl DispatchPermit<'_> {
+impl<'lane> DispatchPermit<'lane> {
+    /// Consume the authorization at the transport boundary, including the last deadline check.
+    pub(crate) fn into_request(self) -> Option<(&'lane rpc::Client, primitives::Bytes)> {
+        (std::time::Instant::now() < self.deadline).then_some((&self.lane.rpc, self.bytes))
+    }
+
     /// Begin the single authorized RPC call while this request can still be dispatched.
     pub async fn send(self, pool: &sqlx::PgPool) -> eyre::Result<()> {
-        let l = self.lane;
-        if std::time::Instant::now() >= self.deadline {
+        let (id, call_number, hash) = (self.id, self.call_number, self.hash);
+        let Some(reply) = rpc::broadcast(self).await else {
             return Ok(());
-        }
-        match l
-            .rpc
-            .call::<primitives::B256>("eth_sendRawTransaction", json!([self.bytes]))
-            .await
-        {
-            Ok(h) if h == self.hash => {
+        };
+        match reply {
+            Ok(h) if h == hash => {
                 // A late reply still identifies its own call even after a retry, receipt or dispute.
                 sqlx::query(
                     "WITH acknowledged AS (
@@ -356,21 +357,21 @@ impl DispatchPermit<'_> {
                         WHERE id=$1 RETURNING id)
                      INSERT INTO observations(request_id,evidence) SELECT id,$3 FROM acknowledged",
                 )
-                .bind(self.id)
-                .bind(self.call_number)
-                .bind(json!({"submission":"rpc_acknowledged","broadcast_call":self.call_number,"transaction_hash":h}))
+                .bind(id)
+                .bind(call_number)
+                .bind(json!({"submission":"rpc_acknowledged","broadcast_call":call_number,"transaction_hash":h}))
                 .execute(pool).await?;
             }
             Ok(h) => {
                 dispute(
                     pool,
-                    self.id,
+                    id,
                     json!({"unexpected_ack":h}),
                     "wrong_broadcast_hash",
                 )
                 .await?;
             }
-            Err(_) => tracing::warn!(id=%self.id,event="rpc.broadcast_unacknowledged"),
+            Err(_) => tracing::warn!(%id,event="rpc.broadcast_unacknowledged"),
         }
         Ok(())
     }

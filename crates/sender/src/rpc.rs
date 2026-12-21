@@ -17,6 +17,23 @@ pub(crate) struct BranchProof {
     pub path: SendPath,
 }
 
+/// Internal callers use specific reads. Only a committed claim authorizes a raw send.
+///
+/// ```no_run
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn dispatch(permit: store::DispatchPermit<'_>, pool: &sqlx::PgPool) -> eyre::Result<()> {
+///     permit.send(pool).await
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0624
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn bypass(client: &rpc::Client) -> Result<String, rpc::Error> {
+///     client.call("eth_sendRawTransaction", serde_json::json!(["0x"])).await
+/// }
+/// # fn main() {}
+/// ```
 #[derive(Clone)]
 pub(crate) struct Client {
     http: reqwest::Client,
@@ -65,13 +82,44 @@ impl Client {
             send_branch: Default::default(),
         })
     }
-    pub async fn call<T: serde::de::DeserializeOwned>(
+
+    // Keep method selection inside this transport, including the untyped request path.
+    async fn call<T: serde::de::DeserializeOwned>(
         &self,
-        method: &str,
+        method: &'static str,
         params: serde_json::Value,
     ) -> Result<T, Error> {
         serde_json::from_value(self.request(method, params).await?)
             .map_err(|_| Error::InvalidResponse)
+    }
+
+    /// Estimate this intent's gas without broadcasting a signed envelope.
+    pub async fn estimate_gas(&self, intent: &crate::model::Intent) -> Result<u64, Error> {
+        let call =
+            json!({"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data});
+        Ok(self
+            .call::<primitives::U64>("eth_estimateGas", json!([call]))
+            .await?
+            .to())
+    }
+
+    /// Read the node's suggested priority fee in wei per gas.
+    pub async fn priority_fee(&self) -> Result<u128, Error> {
+        Ok(self
+            .call::<primitives::U128>("eth_maxPriorityFeePerGas", json!([]))
+            .await?
+            .to())
+    }
+
+    /// Pin the balance to the same block as the account nonce.
+    pub async fn balance(
+        &self,
+        address: primitives::Address,
+        block: &Block,
+    ) -> eyre::Result<primitives::U256> {
+        Ok(self
+            .call("eth_getBalance", json!([address, block.at()]))
+            .await?)
     }
 
     /// Keep a non-null receipt intact until its contents can be validated or disputed.
@@ -87,7 +135,7 @@ impl Client {
 
     async fn request(
         &self,
-        method: &str,
+        method: &'static str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Error> {
         let mut res = self
@@ -212,6 +260,23 @@ impl Client {
         Ok(parent)
     }
 }
+/// Consume the claim even if its deadline passed or the provider loses the reply.
+/// Both the RPC endpoint and the bytes come from the same claim.
+///
+/// ```compile_fail,E0308
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn bypass(bytes: alloy::primitives::Bytes) {
+///     rpc::broadcast(bytes).await;
+/// }
+/// # fn main() {}
+/// ```
+pub(crate) async fn broadcast(
+    permit: crate::store::DispatchPermit<'_>,
+) -> Option<Result<primitives::B256, Error>> {
+    let (client, bytes) = permit.into_request()?;
+    Some(client.call("eth_sendRawTransaction", json!([bytes])).await)
+}
+
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Block {

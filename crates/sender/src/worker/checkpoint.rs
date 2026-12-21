@@ -215,16 +215,6 @@ async fn freeze_unexplained(
     Ok(())
 }
 
-async fn finalized_balance(
-    lane: &config::Lane,
-    block: &rpc::Block,
-) -> eyre::Result<primitives::U256> {
-    Ok(lane
-        .rpc
-        .call("eth_getBalance", json!([lane.address, block.at()]))
-        .await?)
-}
-
 pub(super) async fn audit_checkpoint(
     pool: &sqlx::PgPool,
     lane: &config::Lane,
@@ -232,7 +222,7 @@ pub(super) async fn audit_checkpoint(
 ) -> eyre::Result<bool> {
     let (nonce, balance) = tokio::join!(
         lane.rpc.pinned_nonce(lane.address, block.at()),
-        finalized_balance(lane, block)
+        lane.rpc.balance(lane.address, block)
     );
     let balance_value = match &balance {
         Ok(value) => Some(*value),
@@ -317,7 +307,7 @@ pub(super) async fn funds(
     }
     let (nonce, balance, pending, mined) = tokio::try_join!(
         l.rpc.pinned_nonce(l.address, f.at()),
-        finalized_balance(l, &f),
+        l.rpc.balance(l.address, &f),
         l.rpc.pinned_nonce(l.address, json!("pending")),
         l.rpc.pinned_nonce(l.address, latest.at())
     )?;
