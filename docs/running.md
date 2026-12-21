@@ -51,6 +51,7 @@ A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET tha
 
 ## Implemented boundaries
 
+- Preflight can overlap within a lane. A request stays accepted without a nonce while a lower reservation awaits its first dispatch claim. Once the claim commits, the next nonce is eligible even while the RPC reply is outstanding. Expiry before the claim releases the lower nonce for the waiting request.
 - One supervisor per database, multiple chain/account lanes. Integer wei arithmetic, a 20% gas-limit margin and `2 × base fee + tip` bound execution fees. New reservations use a finalized, hash-pinned balance. The fast fixture also reserves its configured surcharge estimate plus 25%, rounded up. This is a scripted estimate. A real rollup profile needs a suitable live estimator.
 - Each profile may set positive `max_broadcast_calls` and `send_window_ms`. The defaults are four calls including the first, and 90,000 ms. Admission snapshots both limits. Replays wait for the configured number of advancing heads and reconcile the hash before sending. A lost or ambiguous reply retains the nonce and native hold. Fee-only repricing is the next retry extension.
 - The API exposes included and finalized milestones. It retains distinct receipt observations, provider extensions privately, and material assessment changes. A finalized-history contradiction freezes the lane. The published evidence never authorizes financial settlement.

@@ -14,7 +14,7 @@ The script starts disposable PostgreSQL. The tests start two scripted EVM RPC en
 
 ## Design
 
-PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
+PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. The first committed dispatch claim opens the next nonce on that lane. If an unsent reservation expires, the next eligible request reuses its nonce. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
 
 The first slice includes polling, exact-byte retries, provisional receipts, reorg history, finalized success and revert receipts, and crash recovery. Fee-only replacements, SSE delivery, OpenObserve export and measured throughput remain planned. See the [design decisions](docs/problem-space.md), [security and failure cases](docs/design-considerations.md), and [implemented boundaries](docs/running.md#implemented-boundaries).
 

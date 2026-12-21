@@ -166,8 +166,11 @@ pub async fn send_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()
     let Some(funds) = funds(pool, l, &latest).await? else {
         return Ok(());
     };
+    // Queue ready preflights through the two local commits so a burst can progress in one
+    // worker pass. The database enforces the same gate across recovery and competing passes.
+    let allocation = tokio::sync::Mutex::new(());
     let results = stream::iter(rows)
-        .map(|row| process_intent(pool, l, &latest, &funds, row))
+        .map(|row| process_intent(pool, l, &latest, &funds, &allocation, row))
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
@@ -183,11 +186,20 @@ async fn process_intent(
     lane: &config::Lane,
     latest: &rpc::Block,
     funds: &store::Funds,
+    allocation: &tokio::sync::Mutex<()>,
     row: sqlx::postgres::PgRow,
 ) -> eyre::Result<()> {
     let id: uuid::Uuid = row.try_get("id")?;
     let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
-    let attempt = if row.try_get::<String, _>("stage")? == "accepted" {
+    let claim = async |attempt: Option<store::CommittedAttempt>| match attempt {
+        Some(attempt) => {
+            attempt
+                .claim(pool, lane, latest.height(), funds.finalized_nonce)
+                .await
+        }
+        None => Ok(None),
+    };
+    let permit = if row.try_get::<String, _>("stage")? == "accepted" {
         let params =
             json!([{"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data}]);
         let gas = match lane
@@ -213,7 +225,8 @@ async fn process_intent(
             .call::<primitives::U128>("eth_maxPriorityFeePerGas", json!([]))
             .await?;
         let quote = model::Quote::new(gas, latest.base_fee_per_gas.to(), tip.to())?;
-        store::sign(pool, lane, id, &intent, &quote, funds).await?
+        let _turn = allocation.lock().await;
+        claim(store::sign(pool, lane, id, &intent, &quote, funds).await?).await?
     } else {
         let hash = row.try_get::<String, _>("hash")?.parse()?;
         if row.try_get::<i32, _>("calls")? > 0
@@ -222,11 +235,9 @@ async fn process_intent(
             validate(pool, lane, id, &intent, hash, &receipt).await?;
             return Ok(());
         }
-        store::recover(pool, id).await?
+        claim(store::recover(pool, id).await?).await?
     };
-    if let Some(attempt) = attempt
-        && let Some(permit) = attempt.claim(pool, lane, latest.height()).await?
-    {
+    if let Some(permit) = permit {
         permit.send(pool).await?;
     }
     Ok(())

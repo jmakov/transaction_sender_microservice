@@ -70,6 +70,7 @@ pub async fn sign(
     }
     let hold = hold.ok_or_eyre("checked hold unavailable")?;
     let row=sqlx::query("SELECT coalesce(sum(native_hold) FILTER (WHERE stage<>'final' OR nonce >= $3::text::numeric),0)::text AS spent,
+        (min(nonce) FILTER (WHERE calls=0))::text AS first_unsent,
         coalesce((SELECT min(candidate)::text FROM
             (SELECT $3::text::numeric AS candidate UNION ALL SELECT nonce+1 FROM intents
               WHERE chain=$1 AND sender=$2 AND owned AND nonce >= $3::text::numeric) candidates
@@ -89,6 +90,15 @@ pub async fn sign(
         return Ok(None);
     }
     let nonce = row.try_get::<String, _>("next")?.parse::<u64>()?;
+    // Both allocation and dispatch take this lane lock. Only a committed claim makes a
+    // lower reservation irrevocable. A free slot below an older reservation can still be filled.
+    let first_unsent = row
+        .try_get::<Option<String>, _>("first_unsent")?
+        .map(|n| n.parse::<u64>())
+        .transpose()?;
+    if first_unsent.is_some_and(|lower| lower < nonce) {
+        return Ok(None);
+    }
     eyre::ensure!(nonce < u64::MAX, "nonce space exhausted");
     let (bytes, hash) = quote.sign(intent, l, nonce)?;
     sqlx::query("UPDATE intents SET stage='signed',reason=NULL,owned=true,nonce=$2::text::numeric,native_hold=$3::text::numeric,
@@ -120,21 +130,27 @@ impl CommittedAttempt {
         pool: &sqlx::PgPool,
         l: &'lane config::Lane,
         head: u64,
+        finalized_nonce: u64,
     ) -> eyre::Result<Option<DispatchPermit<'lane>>> {
         let mut tx = pool.begin().await?;
         if lock_lane(&mut tx, l).await?.try_get::<bool, _>("frozen")? {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let row=sqlx::query("UPDATE intents SET calls=calls+1,stage='tracking',revision=revision+1,
+        // Previously stored signed rows may already sit above an unclaimed or missing nonce.
+        // A first claim requires a claimed owner for every lower slot above the checkpoint.
+        let row=sqlx::query("UPDATE intents AS owner SET calls=calls+1,stage='tracking',revision=revision+1,
             reason=CASE WHEN calls=call_limit-1 THEN 'attempt_budget_exhausted' ELSE 'dispatch_outcome_unknown' END,last_send_head=$4::text::numeric
             WHERE id=$1 AND chain=$2 AND sender=$3 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
             AND (last_send_head IS NULL OR last_send_head+$5::text::numeric <= $4::text::numeric)
             AND execution_fee <= $6::text::numeric AND native_hold-(body->>'value')::numeric-execution_fee >= $7::text::numeric
+            AND (calls>0 OR nonce-$8::text::numeric = (SELECT count(*) FROM intents p
+                WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
+                  AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))
             RETURNING signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
             .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.to_string()).bind(l.retry_heads.to_string())
-            .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).fetch_optional(&mut *tx).await?;
+            .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).bind(finalized_nonce.to_string()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         let bytes: Vec<u8> = row.try_get("signed_bytes")?;
         let hash = row.try_get::<String, _>("hash")?.parse()?;

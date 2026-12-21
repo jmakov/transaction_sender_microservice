@@ -80,8 +80,21 @@ impl Node {
     fn mine(&mut self) {
         self.height += 1;
         for ((addr, n), hash) in std::mem::take(&mut self.pool) {
-            self.mined.push((self.height, addr, n, hash));
+            let next = self.mined_nonce(addr, self.height);
+            if n == next {
+                self.mined.push((self.height, addr, n, hash));
+            } else if n > next {
+                self.pool.insert((addr, n), hash);
+            }
         }
+    }
+    fn mined_nonce(&self, addr: primitives::Address, height: u64) -> u64 {
+        self.mined
+            .iter()
+            .filter(|(h, a, ..)| *h <= height && *a == addr)
+            .map(|t| t.2 + 1)
+            .max()
+            .unwrap_or(0)
     }
     fn lookup(&self, val: &Value) -> Option<u64> {
         (0..=self.height).find(|n| json!(self.hash(*n)) == *val)
@@ -106,13 +119,7 @@ impl Node {
                     self.lookup(&p[1]["blockHash"])
                         .ok_or_eyre("unknown balance checkpoint")?
                 };
-                let mut next = self
-                    .mined
-                    .iter()
-                    .filter(|(h, a, ..)| *h <= height && *a == addr)
-                    .map(|t| t.2 + 1)
-                    .max()
-                    .unwrap_or(0);
+                let mut next = self.mined_nonce(addr, height);
                 if pending {
                     while self.pool.contains_key(&(addr, next)) {
                         next += 1;
@@ -248,6 +255,123 @@ async fn open(url: &str, schema: &str) -> eyre::Result<sqlx::PgPool> {
         })
         .connect(url)
         .await?)
+}
+
+/// One isolated account, database schema and loopback node for targeted interleavings.
+struct LaneFixture {
+    pool: sqlx::PgPool,
+    schema: String,
+    lane: config::Lane,
+    app: axum::Router,
+    node: Shared,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+impl LaneFixture {
+    async fn new(max_calls: i32) -> eyre::Result<Self> {
+        let url = local_url()?;
+        let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
+        let admin = sqlx::PgPool::connect(&url).await?;
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        let pool = open(&url, &schema).await?;
+        let (up, _) = include_str!("../../../db/migrations/20261221154952_create_sender.sql")
+            .split_once("-- migrate:down")
+            .ok_or_eyre("invalid migration")?;
+        sqlx::raw_sql(up).execute(&pool).await?;
+        let (node, rpc, server) = serve(31337).await?;
+        let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
+            "retry_heads":2,"max_broadcast_calls":max_calls,
+            "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000000"}]}]);
+        let lanes = config::lanes(&profile.to_string(), |key| match key {
+            "RPC" => Some(rpc.clone()),
+            "KEY" => Some(KEY_A.to_owned()),
+            _ => None,
+        })?;
+        let lane = lanes[0].clone();
+        let app = api::router(pool.clone(), lanes).await?;
+        Ok(Self {
+            pool,
+            schema,
+            lane,
+            app,
+            node,
+            server,
+        })
+    }
+
+    async fn close(self) -> eyre::Result<()> {
+        self.server.abort();
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(&self.pool)
+            .await?;
+        self.pool.close().await;
+        Ok(())
+    }
+}
+
+#[test]
+fn miner_keeps_gapped_nonces_queued_per_sender() -> eyre::Result<()> {
+    let mut node = Node::new(31337);
+    let (a, b) = (address(KEY_A)?, address(KEY_B)?);
+    let hash = primitives::B256::ZERO;
+    node.pool.extend([((a, 1), hash), ((b, 0), hash)]);
+    node.mine();
+    assert_eq!(node.mined, [(2, b, 0, hash)]);
+    assert!(node.pool.contains_key(&(a, 1)));
+
+    node.pool.insert((a, 0), hash);
+    node.mine();
+    assert_eq!(node.mined[1..], [(3, a, 0, hash), (3, a, 1, hash)]);
+    assert!(node.pool.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let intent = intent("slow", address(KEY_A)?);
+    // Defer this owner's first claim without holding the lane lock across the second POST.
+    // Other reservations and dispatches still execute all their ordinary database statements.
+    sqlx::raw_sql(
+        "CREATE FUNCTION defer_first_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RETURN NULL; END $$;
+        CREATE TRIGGER defer_claim BEFORE UPDATE OF calls ON intents FOR EACH ROW
+            WHEN (OLD.idem_key='first' AND OLD.calls=0) EXECUTE FUNCTION defer_first_claim()",
+    )
+    .execute(&f.pool)
+    .await?;
+    let first = post(&f.app, "first", intent.clone()).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let reserved = get(&f.app, &first).await?;
+    assert_eq!(reserved["stage"], "signed");
+    assert_eq!(reserved["nonce"], "0");
+    assert_eq!(reserved["broadcast_calls"], 0);
+
+    let second = post(&f.app, "second", intent).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let queued = get(&f.app, &second).await?;
+    assert_eq!(queued["nonce"], Value::Null);
+    assert_eq!(queued["stage"], "accepted");
+    assert_eq!(queued["broadcast_calls"], 0);
+    assert!(f.node.lock().expect("healthy fixture").sends.is_empty());
+
+    sqlx::query("UPDATE intents SET cutoff_ms=0 WHERE idem_key='first'")
+        .execute(&f.pool)
+        .await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(
+        get(&f.app, &first).await?["stage"],
+        "expired_before_broadcast"
+    );
+    let reclaimed = get(&f.app, &second).await?;
+    assert_eq!(reclaimed["nonce"], "0");
+    assert_eq!(reclaimed["broadcast_calls"], 1);
+    f.node.lock().expect("healthy fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &second).await?["stage"], "included");
+    f.close().await
 }
 
 #[tokio::test]
