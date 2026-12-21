@@ -40,6 +40,8 @@ Only the trusted solver should have local write access. RPC URLs, signing keys, 
 
 Startup requires the chain ID and sender address of every lane with unresolved requests or published finals. If startup reports `restore required sender lane`, restore that pair in `SENDER_NETWORKS` with its RPC and signer, then restart. A lane containing only refusals or expirations before broadcast can be omitted.
 
+On restart, `missing_finality_proof` disputes a stored final and freezes its sender. Check the dispatch claim, the finalized account nonce and the last assessment for that receipt block. Its anchor must be pinned for the same lane at or above the inclusion height and within the verified checkpoint. The receipt alone cannot establish finality.
+
 ## Submit and retrieve a receipt
 
 See the [OpenAPI contract](openapi.yaml) for request headers, field formats, response codes and complete example responses.

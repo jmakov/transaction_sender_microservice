@@ -358,14 +358,26 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
     let mut after: Option<uuid::Uuid> = None;
     loop {
         let rows = sqlx::query(
-            "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,
+            "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,p.evidence AS proof,
                 ARRAY(SELECT DISTINCT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id
                  AND o.evidence->'receipt'->>'blockHash'=i.receipt->>'blockHash') AS observations,
-                (SELECT evidence FROM observations o WHERE o.request_id=i.id
-                 AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence->>'canonicality'='canonical'
-                 ORDER BY seq DESC LIMIT 1) AS proof
-            FROM intents i WHERE stage IN ('included','final') AND receipt IS NOT NULL
-            AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 64",
+                (i.stage='final' OR i.finality='finalized') AND (
+                    i.stage='final' AND i.finality='finalized' AND i.canonicality='canonical'
+                    AND p.evidence->>'canonicality'='canonical' AND p.evidence->>'finality'='finalized'
+                    AND i.owned AND i.calls>0 AND i.nonce < (l.checkpoint->>'nonce')::numeric
+                    AND EXISTS (SELECT FROM finalized_blocks b
+                        WHERE (b.chain,b.sender)=(i.chain,i.sender) AND b.hash=p.evidence->>'anchor'
+                        AND b.height BETWEEN (i.receipt->>'blockNumber')::numeric
+                                         AND (l.checkpoint->>'height')::numeric)
+                ) IS NOT TRUE AS missing_finality_proof
+            FROM intents i JOIN sender_lanes l USING(chain,sender)
+            LEFT JOIN LATERAL (
+                SELECT evidence FROM observations o WHERE o.request_id=i.id
+                AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence ? 'canonicality'
+                ORDER BY seq DESC LIMIT 1
+            ) p ON true
+            WHERE (i.stage='final' OR i.finality='finalized' OR (i.stage='included' AND i.receipt IS NOT NULL))
+            AND ($1::uuid IS NULL OR i.id > $1) ORDER BY i.id LIMIT 64",
         )
         .bind(after)
         .fetch_all(pool)
@@ -376,6 +388,18 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
         for row in rows {
             let id = row.try_get("id")?;
             after = Some(id);
+            // A projection update itself pins the receipt block. Only a separate finalized
+            // assessment tied to a consumed nonce and a verified anchor justifies restoration.
+            if row.try_get("missing_finality_proof")? {
+                dispute(
+                    pool,
+                    id,
+                    json!({"dispute":"missing_finality_proof"}),
+                    "missing_finality_proof",
+                )
+                .await?;
+                continue;
+            }
             let saved = row.try_get::<serde_json::Value, _>("receipt")?;
             let observations = row.try_get::<Vec<serde_json::Value>, _>("observations")?;
             let mut merged = saved.clone();

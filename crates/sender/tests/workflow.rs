@@ -2648,3 +2648,85 @@ async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> ey
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn restart_requires_a_finalized_assessment_and_its_pinned_anchor() -> eyre::Result<()> {
+    for case in [
+        "promoted",
+        "provisional",
+        "anchor",
+        "receipt",
+        "nonce",
+        "claim",
+        "stage",
+    ] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "saved").await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mine();
+            if case != "promoted" {
+                n.height += 1;
+                n.finalized = n.height;
+            }
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let original = get(&f.app, &path).await?;
+        let corrupt = match case {
+            "promoted" => {
+                assert_eq!(original["stage"], "included");
+                "UPDATE intents SET stage='final',finality='finalized'"
+            }
+            "provisional" => {
+                "UPDATE observations SET evidence=evidence || '{\"finality\":\"included\"}'
+                WHERE evidence->>'finality'='finalized'"
+            }
+            "anchor" => {
+                "UPDATE observations SET evidence=evidence || '{\"anchor\":\"missing\"}'
+                WHERE evidence->>'finality'='finalized'"
+            }
+            "receipt" => "UPDATE intents SET receipt=NULL",
+            "nonce" => "UPDATE sender_lanes SET checkpoint=checkpoint || '{\"nonce\":0}'",
+            "claim" => "UPDATE intents SET calls=0",
+            "stage" => "UPDATE intents SET stage='tracking',receipt=NULL",
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            sqlx::query(corrupt).execute(&f.pool).await?.rows_affected(),
+            1
+        );
+        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let view = get(&app, &path).await?;
+        assert_eq!(view["stage"], "disputed", "{case}");
+        assert_eq!(view["lane_frozen"], true);
+        assert_eq!(view["reason"], "missing_finality_proof");
+        let reopened = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        assert_eq!(get(&reopened, &path).await?["revision"], view["revision"]);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_keeps_final_when_the_pinned_anchor_precedes_the_checkpoint() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "saved").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.height += 1;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let original = get(&f.app, &path).await?;
+    assert_eq!(original["stage"], "final");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.height += 2;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &path).await?, original);
+    f.close().await
+}
