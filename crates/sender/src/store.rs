@@ -346,6 +346,10 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
     loop {
         let rows = sqlx::query(
             "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,
+                EXISTS(SELECT FROM observations o WHERE o.request_id=i.id
+                 AND o.evidence->'receipt'->>'blockHash'=i.receipt->>'blockHash'
+                 AND o.evidence->'receipt' ? 'status'
+                 AND o.evidence->'receipt'->'status' IS DISTINCT FROM i.receipt->'status') AS outcome_conflict,
                 (SELECT evidence FROM observations o WHERE o.request_id=i.id
                  AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence->>'canonicality'='canonical'
                  ORDER BY seq DESC LIMIT 1) AS proof
@@ -374,7 +378,10 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
             let transaction_count: Option<u64> =
                 serde_json::from_value(proof["block_transaction_count"].clone())?;
             let intent = serde_json::from_value(row.try_get("body")?)?;
-            if !receipt.matches_intent(&intent, *tx.tx_hash()) || !receipt.matches_envelope(&tx) {
+            if !receipt.matches_intent(&intent, *tx.tx_hash())
+                || !receipt.matches_envelope(&tx)
+                || row.try_get::<bool, _>("outcome_conflict")?
+            {
                 dispute(
                     pool,
                     id,

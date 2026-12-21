@@ -1323,6 +1323,7 @@ async fn restart_disputes_inconsistent_receipt_identity_or_status() -> eyre::Res
         json!({"from":address(KEY_B)?}),
         json!({"to":address(KEY_B)?}),
         json!({"status":"0x2"}),
+        json!({"status":"0x0"}),
     ] {
         let f = LaneFixture::new(4).await?;
         let path = submit_and_finalize(&f).await?;
