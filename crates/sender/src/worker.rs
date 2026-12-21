@@ -480,17 +480,19 @@ async fn process_intent(
         if row.try_get::<i32, _>("calls")? > 0
             && let Some(raw) = lane.rpc.receipt(hash).await?
         {
-            let Some(receipt) = validate(pool, id, &intent, hash, raw).await? else {
+            let Some(observation) = validate(pool, id, &intent, hash, raw).await? else {
                 return Ok(());
             };
-            // A stale receipt can survive a reorg in the RPC cache. Only positive
-            // ancestry evidence allows a retry while the provider still returns it.
-            let block = lane
-                .rpc
-                .ancestor(latest.clone(), receipt.block_number.to())
-                .await?;
-            if block.is_none_or(|b| b.hash == receipt.block_hash) {
-                return Ok(());
+            // Without a durable exclusion, a cached receipt requires a fresh branch check.
+            if !observation.excluded {
+                let receipt = observation.receipt;
+                let block = lane
+                    .rpc
+                    .ancestor(latest.clone(), receipt.block_number.to())
+                    .await?;
+                if block.is_none_or(|b| b.hash == receipt.block_hash) {
+                    return Ok(());
+                }
             }
         }
         claim(store::recover(pool, id, gas_limit, latest.base_fee_per_gas.to()).await?).await?
@@ -519,7 +521,7 @@ async fn validate(
     i: &model::Intent,
     hash: primitives::B256,
     raw: serde_json::Value,
-) -> eyre::Result<Option<rpc::Receipt>> {
+) -> eyre::Result<Option<store::Observation>> {
     let Ok(r) = rpc::Receipt::deserialize(&raw) else {
         store::dispute(
             pool,
@@ -540,7 +542,7 @@ async fn validate(
         .await?;
         return Ok(None);
     }
-    Ok(store::observe(pool, id, &r).await?.then_some(r))
+    store::observe(pool, id, r).await
 }
 /// Audit checkpoints used by outstanding owners and published finals independently of receipts.
 async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
@@ -576,6 +578,8 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
     let pages = stream::try_unfold(cursor, |(pool, chain, address, after)| async move {
         let rows = sqlx::query("SELECT id,body,hash,ARRAY(
          SELECT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id AND o.evidence ? 'receipt'
+         AND NOT EXISTS (SELECT FROM observations x WHERE x.request_id=i.id
+                         AND x.evidence->>'excluded_block_hash'=o.evidence->'receipt'->>'blockHash')
          UNION SELECT i.receipt WHERE i.receipt IS NOT NULL) AS candidates
          FROM intents i WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')
          AND id >= coalesce($3::uuid,'00000000-0000-0000-0000-000000000000'::uuid)
@@ -702,14 +706,16 @@ async fn observe_hash(
     let mut candidates: Vec<serde_json::Value> = row.try_get("candidates")?;
     let error = match l.rpc.receipt(hash).await {
         Ok(Some(raw)) => {
-            let Some(receipt) = validate(pool, id, &intent, hash, raw).await? else {
+            let Some(observation) = validate(pool, id, &intent, hash, raw).await? else {
                 return Ok(ObservedReceipts {
                     id,
                     candidates: Vec::new(),
                     lookup_error: None,
                 });
             };
-            candidates.push(serde_json::to_value(receipt)?);
+            if !observation.excluded {
+                candidates.push(serde_json::to_value(observation.receipt)?);
+            }
             None
         }
         Ok(None) => None,
@@ -817,6 +823,13 @@ async fn assess_ready(
         walk?;
         return error.map_or(Ok(()), Err);
     };
+    let proof_at = |height| match verified.filter(|f| f.height() >= height) {
+        Some(f) => store::BranchEvidence::Finalized(f.hash),
+        None => store::BranchEvidence::Latest {
+            checkpoint,
+            head: latest_hash,
+        },
+    };
     'requests: for (id, candidates) in receipts {
         // Withdraw orphans first. At most one candidate may be on this branch.
         let mut inclusion: Option<(&rpc::Receipt, &rpc::Block)> = None;
@@ -825,18 +838,7 @@ async fn assess_ready(
                 continue;
             };
             if block.hash != receipt.block_hash {
-                store::assess(
-                    pool,
-                    l,
-                    id,
-                    receipt,
-                    block,
-                    store::BranchEvidence::Latest {
-                        checkpoint,
-                        head: latest_hash,
-                    },
-                )
-                .await?;
+                store::assess(pool, l, id, receipt, block, proof_at(block.height())).await?;
             } else if let Some((other, _)) = inclusion {
                 store::dispute(pool, id,
                         json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
@@ -863,14 +865,7 @@ async fn assess_ready(
             .await?;
             continue;
         }
-        let proof = match verified.filter(|f| f.height() >= r.block_number.to()) {
-            Some(f) => store::BranchEvidence::Finalized(f.hash),
-            None => store::BranchEvidence::Latest {
-                checkpoint,
-                head: latest_hash,
-            },
-        };
-        store::assess(pool, l, id, r, block, proof).await?;
+        store::assess(pool, l, id, r, block, proof_at(block.height())).await?;
     }
     walk?;
     error.map_or(Ok(()), Err)

@@ -75,6 +75,8 @@ An RPC reply containing both `result` and `error` defers the operation. Retryabl
 
 For `finalized_history_conflict` with equal hashes, compare `previous.block` and `reported.block` in history. An inconsistent parent, gas fields or transaction list can explain the freeze. The transaction digest covers the ordered, fixed-width transaction hashes. It detects changes in the provider's report. The service still relies on the configured provider for consensus evidence. Older checkpoints acquire these fields on the next verified update.
 
+A provisional orphan can return. Once a verified finalized branch proves a different block at that height, history records `excluded_block_hash`, `canonical_block_hash` and the finalized `anchor`. Subsequent polls skip ancestry walks for that excluded block. The sender still checks stale replies for contradictions and follows the transaction hash for inclusion in another block.
+
 ## Implemented boundaries
 
 Supplied `logIndex` values must strictly increase in receipt order. The sender checks ordering across partial observations, including after restart. Missing indices can be supplied later.

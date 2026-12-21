@@ -549,20 +549,32 @@ pub async fn candidates(
     Ok(receipts)
 }
 
-/// Persist receipt contents first. A material disagreement for the same inclusion remains disputed.
-pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> eyre::Result<bool> {
-    let value = serde_json::to_value(r)?;
+pub struct Observation {
+    pub receipt: rpc::Receipt,
+    pub excluded: bool,
+}
+
+/// Persist receipt contents first. Even a stale reply can contradict earlier observations.
+pub async fn observe(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+    r: rpc::Receipt,
+) -> eyre::Result<Option<Observation>> {
+    let value = serde_json::to_value(&r)?;
     let evidence = json!({"receipt":value,"source":r.source()?});
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT stage,receipt,signed_bytes FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
+        "SELECT stage,receipt,signed_bytes,EXISTS(SELECT FROM observations
+            WHERE request_id=$1 AND evidence->>'excluded_block_hash'=$2) AS excluded
+         FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
     )
     .bind(id)
+    .bind(r.block_hash.to_string())
     .fetch_one(&mut *tx)
     .await?;
     let stage: String = row.try_get("stage")?;
     if stage == "disputed" {
-        return Ok(false);
+        return Ok(None);
     }
     if !r.matches_envelope(&rpc::signed_envelope(row.try_get("signed_bytes")?)?) {
         tx.rollback().await?;
@@ -573,7 +585,7 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
             "receipt_mismatch",
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
     let prior = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT DISTINCT evidence->'receipt' FROM observations
@@ -597,11 +609,12 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
     {
         tx.rollback().await?;
         dispute(pool, id, evidence, "conflicting_receipt").await?;
-        return Ok(false);
+        return Ok(None);
     }
+    let excluded: bool = row.try_get("excluded")?;
     let fresh = record(&mut tx, id, &evidence).await?;
     // A withdrawn or previously superseded receipt needs new ancestry evidence to be reinstated.
-    if prior.is_empty() && current.is_none() && stage != "final" {
+    if !excluded && prior.is_empty() && current.is_none() && stage != "final" {
         sqlx::query("UPDATE intents SET receipt=$2,stage='included',canonicality='unknown',finality='included',reason=NULL,revision=revision+1 WHERE id=$1")
             .bind(id).bind(value).execute(&mut *tx).await?;
     } else if let Some(current) = same_block {
@@ -619,7 +632,10 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
             .await?;
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(Observation {
+        receipt: r,
+        excluded,
+    }))
 }
 /// A provisional head extends the durable checkpoint. A final proof uses that checkpoint itself.
 pub enum BranchEvidence {
@@ -705,7 +721,7 @@ pub async fn assess(
         return Ok(());
     }
     let slot = row.try_get::<String, _>("nonce")?.parse::<u64>()?;
-    if finalized_nonce.is_some_and(|n| n <= slot) {
+    if canonical && finalized_nonce.is_some_and(|n| n <= slot) {
         tx.rollback().await?;
         dispute(
             pool,
@@ -717,7 +733,6 @@ pub async fn assess(
         return Ok(());
     }
     if finalized
-        && canonical
         && let Some(hash) = pinned_hash(&mut tx, &chain, block.height()).await?
         && hash != block.hash.to_string()
     {
@@ -759,10 +774,40 @@ pub async fn assess(
             Some(&value),
         )
     } else {
+        // A provisional orphan may return. Only retire this exact block after proving a
+        // different block at its height on the verified finalized branch.
+        let excluded = if finalized {
+            sqlx::query(
+                "INSERT INTO finalized_blocks(chain,sender,height,hash)
+                VALUES ($1,$2,$3::text::numeric,$4) ON CONFLICT DO NOTHING",
+            )
+            .bind(&chain)
+            .bind(l.address.to_string())
+            .bind(block.height().to_string())
+            .bind(block.hash.to_string())
+            .execute(&mut *tx)
+            .await?;
+            record(
+                &mut tx,
+                id,
+                &json!({"excluded_block_hash":r.block_hash,
+                "canonical_block_hash":block.hash,"anchor":anchor}),
+            )
+            .await?
+        } else {
+            false
+        };
         if current
             .as_ref()
             .is_none_or(|p| p["blockHash"] != value["blockHash"])
         {
+            if excluded {
+                sqlx::query("UPDATE intents SET revision=revision+1 WHERE id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
             return Ok(());
         }
         ("tracking", "orphaned", "unconfirmed", None)

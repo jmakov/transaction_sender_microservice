@@ -1098,6 +1098,145 @@ async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Re
 }
 
 #[tokio::test]
+async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_send(&f, "orphan").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let original = get(&f.app, &path).await?;
+    assert_eq!(original["stage"], "included");
+    let (_, sender, nonce, hash) = {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = 2;
+        n.branch = 1;
+        n.height = 3;
+        n.finalized = 3;
+        n.mined.pop().expect("original inclusion")
+    };
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let mut reads = Vec::new();
+    for height in [8, 20, 60] {
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.height = height;
+            n.finalized = height;
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        // After the audit catches up, old receipts must not force another walk.
+        f.node.lock().expect("fixture").ancestor_reads = 0;
+        worker::observe_once(&f.pool, &f.lane).await?;
+        reads.push(f.node.lock().expect("fixture").ancestor_reads);
+    }
+    assert_eq!(reads, [0, 0, 0]);
+    let orphan = get(&f.app, &path).await?;
+    assert_eq!(orphan["canonicality"], "orphaned");
+    assert_eq!(orphan["active_sends"], false);
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.missing_parent = Some(3);
+        n.returned_receipt = Some(original["receipt"].clone());
+    }
+    let lane = LaneFixture::configured_lane(&f.rpc_url, 1)?;
+    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    worker::observe_once(&f.pool, &lane).await?;
+    assert_eq!(f.node.lock().expect("fixture").ancestor_reads, 0);
+    assert_eq!(get(&app, &path).await?["canonicality"], "orphaned");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.returned_receipt = None;
+        n.pool.insert((sender, nonce), hash);
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &lane).await?;
+    let final_view = get(&app, &path).await?;
+    assert_eq!(final_view["stage"], "final");
+    assert_eq!(final_view["receipt"]["blockNumber"], "0x3d");
+    assert!(
+        final_view["history"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|e| e["receipt"] == original["receipt"])
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "temporary").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let original = get(&f.app, &path).await?;
+    let mined = {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = 2;
+        n.branch = 1;
+        n.height = 3;
+        n.mined.pop().expect("original inclusion")
+    };
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["canonicality"], "orphaned");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branch = 0;
+        n.hide_receipts = true;
+        n.mined.push(mined);
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "final");
+    assert_eq!(view["receipt"], original["receipt"]);
+    f.close().await
+}
+
+#[tokio::test]
+async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evidence()
+-> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "cached").await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let mut stale = get(&f.app, &path).await?["receipt"].clone();
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mined.clear();
+        n.branched_at = 2;
+        n.branch = 1;
+        n.height = 4;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let provisional = get(&f.app, &path).await?;
+    assert_eq!(provisional["canonicality"], "orphaned");
+    f.node.lock().expect("fixture").finalized = 4;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let excluded = get(&f.app, &path).await?;
+    assert_ne!(excluded["revision"], provisional["revision"]);
+    assert_eq!(
+        excluded["history"]
+            .as_array()
+            .expect("history")
+            .last()
+            .expect("exclusion")["excluded_block_hash"],
+        stale["blockHash"]
+    );
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.returned_receipt = Some(stale.clone());
+        n.missing_parent = Some(3);
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 2);
+    stale["status"] = json!("0x0");
+    f.node.lock().expect("fixture").returned_receipt = Some(stale);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["reason"], "conflicting_receipt");
+    f.close().await
+}
+
+#[tokio::test]
 async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
