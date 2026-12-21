@@ -8,20 +8,28 @@ use std::{collections, time};
 
 pub use crate::store::DispatchPermit;
 
+async fn saved_checkpoint(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+) -> eyre::Result<Option<serde_json::Value>> {
+    Ok(
+        sqlx::query_scalar("SELECT checkpoint FROM sender_lanes WHERE chain=$1 AND sender=$2")
+            .bind(l.chain.to_string())
+            .bind(l.address.to_string())
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 /// Pin finalized history before using it to publish final receipts or to reuse native funds.
 async fn checkpoint(
     pool: &sqlx::PgPool,
     l: &config::Lane,
     f: &rpc::Block,
-    nonce: u64,
+    nonce: Option<u64>,
     balance: Option<primitives::U256>,
 ) -> eyre::Result<Option<serde_json::Value>> {
-    let previous: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT checkpoint FROM sender_lanes WHERE chain=$1 AND sender=$2")
-            .bind(l.chain.to_string())
-            .bind(l.address.to_string())
-            .fetch_one(pool)
-            .await?;
+    let previous = saved_checkpoint(pool, l).await?;
     let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
     let mut contradiction = false;
     if let Some(old) = &previous {
@@ -31,9 +39,9 @@ async fn checkpoint(
         };
         let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
         contradiction = json!(ancestor.hash) != old["hash"]
-            || nonce < previous_nonce
+            || nonce.is_some_and(|n| n < previous_nonce)
             || (f.height() == height
-                && (nonce != previous_nonce
+                && (nonce.is_some_and(|n| n != previous_nonce)
                     || (balance.is_some()
                         && old
                             .get("balance_wei")
@@ -86,6 +94,7 @@ async fn checkpoint(
     if row.try_get::<bool, _>("frozen")? {
         return Ok(None);
     }
+    let Some(nonce) = nonce else { return Ok(None) };
     if let Some(start) = row.try_get::<Option<String>, _>("start_nonce")? {
         let lower = match &previous {
             // Older checkpoints did not verify ownership when the independent audit advanced.
@@ -201,7 +210,12 @@ async fn audit_checkpoint(
         Ok(value) => Some(*value),
         Err(_) => None,
     };
-    let verified = checkpoint(pool, lane, block, nonce?, balance_value).await?;
+    let nonce_value = match &nonce {
+        Ok(value) => Some(*value),
+        Err(_) => None,
+    };
+    let verified = checkpoint(pool, lane, block, nonce_value, balance_value).await?;
+    nonce?;
     balance?;
     Ok(verified.is_some())
 }
@@ -222,7 +236,7 @@ async fn funds(
         l.rpc.pinned_nonce(l.address, json!("pending")),
         l.rpc.pinned_nonce(l.address, latest.at())
     )?;
-    let Some(checkpoint) = checkpoint(pool, l, &f, nonce, Some(balance)).await? else {
+    let Some(checkpoint) = checkpoint(pool, l, &f, Some(nonce), Some(balance)).await? else {
         return Ok(None);
     };
     let mut tx = pool.begin().await?;
@@ -478,6 +492,15 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
         let latest = l.rpc.block("latest").await?;
         let latest_hash = latest.hash;
         let finalized = l.rpc.block("finalized").await;
+        #[derive(serde::Deserialize)]
+        struct SavedBlock {
+            height: u64,
+            hash: primitives::B256,
+        }
+        let saved: Option<SavedBlock> = saved_checkpoint(pool, l)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()?;
         let mut blocks: collections::BTreeMap<_, _> = receipts
             .iter()
             .flat_map(|(_, candidates)| {
@@ -488,6 +511,12 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
             .collect();
         if let Ok(f) = &finalized {
             blocks.insert(f.height(), None);
+        }
+        if let Some(saved) = &saved {
+            blocks.insert(saved.height, None);
+            if let Some(child) = saved.height.checked_add(1) {
+                blocks.insert(child, None);
+            }
         }
         let walk = l.rpc.fill_ancestors(latest, &mut blocks).await;
         let mut verified = None;
@@ -503,6 +532,27 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 Err(e) => error = Some(e),
             }
         }
+        // The child's parent hash also proves the link when the checkpoint body is unavailable.
+        let checkpoint_hash = verified.map(|f| f.hash).or_else(|| {
+            let saved = saved.as_ref()?;
+            let hash = blocks
+                .get(&saved.height)
+                .and_then(Option::as_ref)
+                .map(|b| b.hash)
+                .or_else(|| {
+                    blocks
+                        .get(&saved.height.checked_add(1)?)?
+                        .as_ref()
+                        .map(|b| b.parent_hash)
+                });
+            (hash == Some(saved.hash)).then_some(saved.hash)
+        });
+        let Some(checkpoint) = checkpoint_hash else {
+            tracing::warn!(chain=l.chain,sender=%l.address,head=%latest_hash,event="receipt.unverified_branch");
+            walk?;
+            finalized?;
+            return error.map_or(Ok(()), Err);
+        };
         'requests: for (id, candidates) in receipts {
             // Withdraw orphans first. At most one candidate may be on this branch.
             let mut inclusion: Option<(&rpc::Receipt, &rpc::Block)> = None;
@@ -511,7 +561,19 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                     continue;
                 };
                 if block.hash != receipt.block_hash {
-                    store::assess(pool, l, id, receipt, block, false, latest_hash).await?;
+                    store::assess(
+                        pool,
+                        l,
+                        id,
+                        receipt,
+                        block,
+                        store::BranchEvidence {
+                            checkpoint,
+                            finalized: false,
+                            anchor: latest_hash,
+                        },
+                    )
+                    .await?;
                 } else if let Some((other, _)) = inclusion {
                     store::dispute(pool, id,
                         json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
@@ -547,8 +609,11 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 id,
                 r,
                 block,
-                final_anchor.is_some(),
-                final_anchor.unwrap_or(latest_hash),
+                store::BranchEvidence {
+                    checkpoint,
+                    finalized: final_anchor.is_some(),
+                    anchor: final_anchor.unwrap_or(latest_hash),
+                },
             )
             .await?;
         }

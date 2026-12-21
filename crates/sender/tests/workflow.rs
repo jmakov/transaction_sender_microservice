@@ -46,6 +46,7 @@ struct Node {
     hide_receipts: bool,
     receipt_unavailable: bool,
     balance_unavailable: bool,
+    nonce_unavailable: bool,
     revert: bool,
     sends: Vec<primitives::Bytes>,
     pool: collections::BTreeMap<(primitives::Address, u64), primitives::B256>,
@@ -72,6 +73,7 @@ impl Node {
             hide_receipts: false,
             receipt_unavailable: false,
             balance_unavailable: false,
+            nonce_unavailable: false,
             revert: false,
             sends: vec![],
             pool: Default::default(),
@@ -206,6 +208,7 @@ async fn rpc(
     let mut node = node.lock().expect("fixture lock should be healthy");
     if (req["method"] == "eth_getTransactionReceipt" && node.receipt_unavailable)
         || (req["method"] == "eth_getBalance" && node.balance_unavailable)
+        || (req["method"] == "eth_getTransactionCount" && node.nonce_unavailable)
     {
         return (
             http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1286,6 +1289,80 @@ async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
     worker::send_once(&f.pool, &f.lane).await?;
     Ok(path)
+}
+
+async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
+    let path = submit_and_send(f, "first-final").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["stage"], "final");
+    Ok(path)
+}
+
+#[tokio::test]
+async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_finalize(&f).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branch = 1;
+        n.branched_at = n.finalized;
+        n.nonce_unavailable = true;
+    }
+    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "finalized_history_conflict");
+    assert_eq!(view["lane_frozen"], true);
+    f.close().await
+}
+
+#[tokio::test]
+async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = submit_and_finalize(&f).await?;
+    let second = submit_and_send(&f, "second").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = 2;
+        n.branch = 1;
+        n.finalized = 1;
+        n.mine();
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let original = get(&f.app, &first).await?;
+    assert_eq!(original["stage"], "final");
+    assert_eq!(original["lane_frozen"], false);
+    let provisional = get(&f.app, &second).await?;
+    assert_eq!(provisional["stage"], "included");
+    assert_eq!(provisional["canonicality"], "unknown");
+    assert!(provisional["receipt"].is_object());
+    // First establish the compatible inclusion, then ask a stale fork to retract it.
+    f.node.lock().expect("fixture").branch = 0;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let compatible = get(&f.app, &second).await?;
+    assert_eq!(compatible["canonicality"], "canonical");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branch = 1;
+        n.hide_receipts = true;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let unchanged = get(&f.app, &second).await?;
+    assert_eq!(unchanged["canonicality"], "canonical");
+    assert_eq!(unchanged["receipt"], compatible["receipt"]);
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branch = 0;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &second).await?["stage"], "final");
+    f.close().await
 }
 
 #[tokio::test]

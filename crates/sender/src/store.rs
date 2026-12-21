@@ -458,28 +458,35 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
     tx.commit().await?;
     Ok(true)
 }
+/// The durable finalized hash that the observed branch extended when evidence was collected.
+pub struct BranchEvidence {
+    pub checkpoint: primitives::B256,
+    pub anchor: primitives::B256,
+    pub finalized: bool,
+}
+
 pub async fn assess(
     pool: &sqlx::PgPool,
     l: &config::Lane,
     id: uuid::Uuid,
     r: &rpc::Receipt,
     block: &rpc::Block,
-    finalized: bool,
-    anchor: primitives::B256,
+    proof: BranchEvidence,
 ) -> eyre::Result<()> {
     let mut tx = pool.begin().await?;
-    let mut finalized_nonce = None;
-    if finalized {
-        let lane = lock_lane(&mut tx, l).await?;
-        let checkpoint = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")?;
-        let Some(checkpoint) = checkpoint else {
-            return Ok(());
-        };
-        if lane.try_get::<bool, _>("frozen")? || checkpoint["hash"] != json!(anchor) {
-            return Ok(());
-        }
-        finalized_nonce = Some(serde_json::from_value::<u64>(checkpoint["nonce"].clone())?);
+    let lane = lock_lane(&mut tx, l).await?;
+    let Some(checkpoint) = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")? else {
+        return Ok(());
+    };
+    if lane.try_get::<bool, _>("frozen")? || checkpoint["hash"] != json!(proof.checkpoint) {
+        return Ok(());
     }
+    let BranchEvidence {
+        finalized, anchor, ..
+    } = proof;
+    let finalized_nonce = finalized
+        .then(|| serde_json::from_value::<u64>(checkpoint["nonce"].clone()))
+        .transpose()?;
     let row = sqlx::query(
         "SELECT stage,receipt,canonicality,finality,nonce::text,signed_bytes,
             CASE WHEN reason IN ('rechecking_block_fee','rechecking_block_gas') THEN
