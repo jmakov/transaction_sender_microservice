@@ -285,10 +285,8 @@ impl<'lane> DispatchPermit<'lane> {
     pub async fn send(self) -> eyre::Result<()> {
         let (pool, _) = self.lane.parts();
         let (id, call_number, hash) = (self.id, self.call_number, self.hash);
-        let Some(reply) = rpc::broadcast(self).await else {
-            return Ok(());
-        };
-        match reply {
+        match rpc::broadcast(self).await {
+            Err(rpc::Error::DispatchExpired) => return Ok(()),
             Ok(h) if h == hash => {
                 // A late reply still identifies its own call even after a retry, receipt or dispute.
                 sqlx::query(

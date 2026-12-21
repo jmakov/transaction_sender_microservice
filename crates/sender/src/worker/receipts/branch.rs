@@ -53,8 +53,8 @@ impl<'lane> UnverifiedBranch<'lane> {
         error: &mut Option<eyre::Report>,
     ) -> eyre::Result<Self> {
         let rpc = &lane.config().rpc;
-        let latest = rpc.block("latest").await?;
-        let finalized = match rpc.block("finalized").await {
+        let latest = rpc.latest().await?;
+        let finalized = match rpc.finalized().await {
             Ok(block) => FinalizedHead::Reported(block),
             Err(e) => {
                 *error = Some(e);

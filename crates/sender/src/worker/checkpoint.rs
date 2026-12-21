@@ -238,7 +238,7 @@ pub(super) async fn audit_checkpoint(
     block: &rpc::Block,
 ) -> eyre::Result<Option<AuditedCheckpoint>> {
     let (nonce, balance) = tokio::join!(
-        lane.rpc.pinned_nonce(lane.address, block.at()),
+        lane.rpc.pinned_nonce(lane.address, block),
         lane.rpc.balance(lane.address, block)
     );
     let balance_value = match &balance {
@@ -273,7 +273,7 @@ pub(super) async fn audit_finalized_once(restored: &config::RestoredLane) -> eyr
     .await?;
     if audit_required {
         eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
-        let f = l.rpc.block("finalized").await?;
+        let f = l.rpc.finalized().await?;
         audit_checkpoint(pool, l, &f).await?;
     }
     Ok(())
@@ -320,7 +320,7 @@ pub(super) async fn funds(
     latest: &rpc::Block,
     previous_tip: Option<&str>,
 ) -> eyre::Result<Option<store::Funds>> {
-    let f = l.rpc.block("finalized").await?;
+    let f = l.rpc.finalized().await?;
     let Some(proof) = l.rpc.send_path(l.chain, latest, &f).await? else {
         return Ok(None);
     };
@@ -328,10 +328,10 @@ pub(super) async fn funds(
         return Ok(None);
     }
     let (nonce, balance, pending, mined) = tokio::try_join!(
-        l.rpc.pinned_nonce(l.address, f.at()),
+        l.rpc.pinned_nonce(l.address, &f),
         l.rpc.balance(l.address, &f),
-        l.rpc.pinned_nonce(l.address, json!("pending")),
-        l.rpc.pinned_nonce(l.address, latest.at())
+        l.rpc.pending_nonce(l.address),
+        l.rpc.pinned_nonce(l.address, latest)
     )?;
     let Some(checkpoint) = checkpoint(pool, l, &f, Some(nonce), Some(balance)).await? else {
         return Ok(None);

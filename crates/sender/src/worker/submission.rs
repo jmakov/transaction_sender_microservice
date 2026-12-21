@@ -18,7 +18,7 @@ pub(super) async fn send_once(restored: &config::RestoredLane) -> eyre::Result<(
     };
     let previous_tip: Option<&str> = first.try_get("retry_tip")?;
     eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
-    let latest = l.rpc.block("latest").await?;
+    let latest = l.rpc.latest().await?;
     let Some(funds) = checkpoint::funds(pool, l, &latest, previous_tip).await? else {
         return Ok(());
     };

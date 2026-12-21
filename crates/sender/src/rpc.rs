@@ -27,10 +27,18 @@ pub(crate) struct BranchProof {
 /// # fn main() {}
 /// ```
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
 /// async fn bypass(client: &rpc::Client) -> Result<String, rpc::Error> {
 ///     client.call("eth_sendRawTransaction", serde_json::json!(["0x"])).await
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0599
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn untyped(client: &rpc::Client) {
+///     client.request("eth_sendRawTransaction", serde_json::json!(["0x"])).await;
 /// }
 /// # fn main() {}
 /// ```
@@ -42,6 +50,8 @@ pub(crate) struct Client {
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
+    #[error("dispatch permit expired before broadcast")]
+    DispatchExpired,
     #[error("RPC unavailable")]
     Unavailable,
     #[error("invalid RPC response")]
@@ -64,6 +74,81 @@ fn response_result(mut data: serde_json::Value) -> Result<serde_json::Value, Err
     }
 }
 
+// Method selection and serialization share one exhaustive match. A broadcast can
+// only be represented by its durable claim, including the original RPC endpoint.
+enum Request<'a> {
+    ChainId(&'a Client),
+    EstimateGas(&'a Client, &'a crate::model::Intent),
+    PriorityFee(&'a Client),
+    Balance(&'a Client, primitives::Address, &'a Block),
+    Receipt(&'a Client, primitives::B256),
+    Latest(&'a Client),
+    Finalized(&'a Client),
+    Parent(&'a Client, primitives::B256),
+    PinnedNonce(&'a Client, primitives::Address, &'a Block),
+    PendingNonce(&'a Client, primitives::Address),
+    Broadcast(crate::store::DispatchPermit<'a>),
+}
+
+impl Request<'_> {
+    async fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
+        serde_json::from_value(self.execute().await?).map_err(|_| Error::InvalidResponse)
+    }
+
+    async fn execute(self) -> Result<serde_json::Value, Error> {
+        let (client, method, params) = match self {
+            Self::ChainId(client) => (client, "eth_chainId", json!([])),
+            Self::EstimateGas(client, intent) => (
+                client,
+                "eth_estimateGas",
+                json!([{"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data}]),
+            ),
+            Self::PriorityFee(client) => (client, "eth_maxPriorityFeePerGas", json!([])),
+            Self::Balance(client, address, block) => {
+                (client, "eth_getBalance", json!([address, block.at()]))
+            }
+            Self::Receipt(client, hash) => (client, "eth_getTransactionReceipt", json!([hash])),
+            Self::Latest(client) => (client, "eth_getBlockByNumber", json!(["latest", false])),
+            Self::Finalized(client) => {
+                (client, "eth_getBlockByNumber", json!(["finalized", false]))
+            }
+            Self::Parent(client, hash) => (client, "eth_getBlockByHash", json!([hash, false])),
+            Self::PinnedNonce(client, address, block) => (
+                client,
+                "eth_getTransactionCount",
+                json!([address, block.at()]),
+            ),
+            Self::PendingNonce(client, address) => (
+                client,
+                "eth_getTransactionCount",
+                json!([address, "pending"]),
+            ),
+            Self::Broadcast(permit) => {
+                let (client, bytes) = permit.into_request().ok_or(Error::DispatchExpired)?;
+                (client, "eth_sendRawTransaction", json!([bytes]))
+            }
+        };
+        let mut res = client
+            .http
+            .post(client.url.clone())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if !res.status().is_success() {
+            return Err(Error::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|_| Error::Unavailable)? {
+            if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return Err(Error::InvalidResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        response_result(serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?)
+    }
+}
+
 impl Client {
     pub fn new(url: &str) -> eyre::Result<Self> {
         let url = reqwest::Url::parse(url).map_err(|_| eyre::eyre!("invalid RPC URL"))?;
@@ -83,30 +168,18 @@ impl Client {
         })
     }
 
-    // Keep method selection inside this transport, including the untyped request path.
-    async fn call<T: serde::de::DeserializeOwned>(
-        &self,
-        method: &'static str,
-        params: serde_json::Value,
-    ) -> Result<T, Error> {
-        serde_json::from_value(self.request(method, params).await?)
-            .map_err(|_| Error::InvalidResponse)
-    }
-
     /// Estimate this intent's gas without broadcasting a signed envelope.
     pub async fn estimate_gas(&self, intent: &crate::model::Intent) -> Result<u64, Error> {
-        let call =
-            json!({"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data});
-        Ok(self
-            .call::<primitives::U64>("eth_estimateGas", json!([call]))
+        Ok(Request::EstimateGas(self, intent)
+            .decode::<primitives::U64>()
             .await?
             .to())
     }
 
     /// Read the node's suggested priority fee in wei per gas.
     pub async fn priority_fee(&self) -> Result<u128, Error> {
-        Ok(self
-            .call::<primitives::U128>("eth_maxPriorityFeePerGas", json!([]))
+        Ok(Request::PriorityFee(self)
+            .decode::<primitives::U128>()
             .await?
             .to())
     }
@@ -117,9 +190,7 @@ impl Client {
         address: primitives::Address,
         block: &Block,
     ) -> eyre::Result<primitives::U256> {
-        Ok(self
-            .call("eth_getBalance", json!([address, block.at()]))
-            .await?)
+        Ok(Request::Balance(self, address, block).decode().await?)
     }
 
     /// Keep a non-null receipt intact until its contents can be validated or disputed.
@@ -127,57 +198,58 @@ impl Client {
         &self,
         hash: primitives::B256,
     ) -> Result<Option<serde_json::Value>, Error> {
-        let value = self
-            .request("eth_getTransactionReceipt", json!([hash]))
-            .await?;
+        let value = Request::Receipt(self, hash).execute().await?;
         Ok((!value.is_null()).then_some(value))
     }
 
-    async fn request(
-        &self,
-        method: &'static str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, Error> {
-        let mut res = self
-            .http
-            .post(self.url.clone())
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
-            .send()
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if !res.status().is_success() {
-            return Err(Error::Unavailable);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| Error::Unavailable)? {
-            if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
-                return Err(Error::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        response_result(serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?)
-    }
     pub async fn chain(&self) -> eyre::Result<u64> {
-        Ok(self
-            .call::<primitives::U64>("eth_chainId", json!([]))
+        Ok(Request::ChainId(self)
+            .decode::<primitives::U64>()
             .await?
             .to())
     }
-    pub async fn block(&self, tag: &str) -> eyre::Result<Block> {
-        self.call::<Option<Block>>("eth_getBlockByNumber", json!([tag, false]))
+
+    pub async fn latest(&self) -> eyre::Result<Block> {
+        Request::Latest(self)
+            .decode::<Option<Block>>()
             .await?
             .ok_or_eyre("block unavailable")
     }
+
+    pub async fn finalized(&self) -> eyre::Result<Block> {
+        Request::Finalized(self)
+            .decode::<Option<Block>>()
+            .await?
+            .ok_or_eyre("block unavailable")
+    }
+
+    /// A pending nonce cannot stand in for the account state at a particular block.
+    ///
+    /// ```compile_fail,E0308
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+    /// async fn unpinned(client: &rpc::Client, sender: alloy::primitives::Address) {
+    ///     client.pinned_nonce(sender, serde_json::json!("pending")).await;
+    /// }
+    /// # fn main() {}
+    /// ```
     pub async fn pinned_nonce(
         &self,
         address: primitives::Address,
-        at: serde_json::Value,
+        block: &Block,
     ) -> eyre::Result<u64> {
-        Ok(self
-            .call::<primitives::U64>("eth_getTransactionCount", json!([address, at]))
+        Ok(Request::PinnedNonce(self, address, block)
+            .decode::<primitives::U64>()
             .await?
             .to())
     }
+
+    pub async fn pending_nonce(&self, address: primitives::Address) -> eyre::Result<u64> {
+        Ok(Request::PendingNonce(self, address)
+            .decode::<primitives::U64>()
+            .await?
+            .to())
+    }
+
     /// Reuse the witness from the latest branch, including its original transaction order.
     pub async fn send_path(
         &self,
@@ -249,8 +321,8 @@ impl Client {
     }
 
     async fn parent(&self, hash: primitives::B256, child_height: u64) -> eyre::Result<Block> {
-        let parent = self
-            .call::<Option<Block>>("eth_getBlockByHash", json!([hash, false]))
+        let parent = Request::Parent(self, hash)
+            .decode::<Option<Block>>()
             .await?
             .ok_or_eyre("missing ancestor")?;
         eyre::ensure!(
@@ -272,9 +344,8 @@ impl Client {
 /// ```
 pub(crate) async fn broadcast(
     permit: crate::store::DispatchPermit<'_>,
-) -> Option<Result<primitives::B256, Error>> {
-    let (client, bytes) = permit.into_request()?;
-    Some(client.call("eth_sendRawTransaction", json!([bytes])).await)
+) -> Result<primitives::B256, Error> {
+    Request::Broadcast(permit).decode().await
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
@@ -306,7 +377,7 @@ impl Block {
     pub fn height(&self) -> u64 {
         self.number.to()
     }
-    pub fn at(&self) -> serde_json::Value {
+    fn at(&self) -> serde_json::Value {
         json!({"blockHash":self.hash,"requireCanonical":true})
     }
 }
