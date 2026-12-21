@@ -311,6 +311,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221154952_create_sender.sql"),
         include_str!("../../../db/migrations/20261221210246_track_lane_revision.sql"),
         include_str!("../../../db/migrations/20261221212102_pin_finalized_blocks.sql"),
+        include_str!("../../../db/migrations/20261221212341_track_lane_backlog.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -517,7 +518,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         "name":name,"chain_id":31337+i,"rpc_env":name,"finality":"finalized_head","retry_heads":if i==0{2}else{12},
         "surcharge_estimate_wei":if i==0{"0"}else{"101"},
         "senders":[{"address":a,"key_env":"A","fee_ceiling_wei":if i==0{"3000000000000000"}else{"300000000000000"}},
-                   {"address":b,"key_env":"B","fee_ceiling_wei":"300000000000000"}]
+                   {"address":b,"key_env":"B","fee_ceiling_wei":"300000000000000","max_outstanding_requests":4097}]
     })).collect::<Vec<_>>()).to_string();
     let load = || {
         config::lanes(&profiles, |k| match k {
@@ -531,6 +532,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let lanes = load()?;
     let app = api::router(pool.clone(), lanes.clone()).await?;
 
+    check_backlog_admission(&pool, &app, b).await?;
     let (lost, duplicate) = tokio::try_join!(
         post(&app, "fill", intent("slow", a)),
         post(&app, "fill", intent("slow", a))
@@ -728,6 +730,39 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+/// Seed a full send backlog on one lane and race for the last observation slot after inclusion.
+async fn check_backlog_admission(
+    pool: &sqlx::PgPool,
+    app: &axum::Router,
+    sender: primitives::Address,
+) -> eyre::Result<()> {
+    let body = intent("fast", sender);
+    sqlx::query("INSERT INTO intents(id,idem_key,chain,sender,body,fee_ceiling,cutoff_ms,call_limit)
+        SELECT gen_random_uuid(),'backlog-'||n,'31338',$1,$2,'1',0,1 FROM generate_series(1,4096) n")
+        .bind(sender.to_string()).bind(&body).execute(pool).await?;
+    let submit = |key| request(app, http::Method::POST, "/transactions", key, body.clone());
+    assert_eq!(submit("backlog-first").await?.0, 429);
+
+    sqlx::query("UPDATE intents SET stage='included' WHERE idem_key LIKE 'backlog-%'")
+        .execute(pool)
+        .await?;
+    let (a, b) = tokio::try_join!(submit("backlog-first"), submit("backlog-second"))?;
+    let (key, winner, loser) = if a.0 == 202 {
+        ("backlog-first", a, b)
+    } else {
+        ("backlog-second", b, a)
+    };
+    assert_eq!(winner.0, 202);
+    assert_eq!(loser.0, 429);
+    assert_eq!(submit(key).await?, winner);
+    post(app, "backlog-other-lane", intent("slow", sender)).await?;
+
+    sqlx::query("DELETE FROM intents WHERE idem_key LIKE 'backlog-%'")
+        .execute(pool)
         .await?;
     Ok(())
 }

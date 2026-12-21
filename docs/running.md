@@ -48,6 +48,8 @@ curl -i http://127.0.0.1:8080/transactions \
 
 A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET that path. Retry a lost POST using the same body and key. A conflicting key binding returns `409`. Unsupported network/account pairs return `422`. New work at the per-lane limit returns `429`. Matching replays still recover the original ID. Wei values are unsigned decimal strings. The optional fields `execution_fee_ceiling_wei` and `send_deadline_ms` can tighten the configured fee ceiling and 90-second send window. Deadlines are Unix milliseconds.
 
+Each chain/sender has two admission limits. `accepted`, `signed` and `tracking` occupy one of 4,096 slots awaiting inclusion. These stages plus `included` and `disputed` count toward `max_outstanding_requests`, a positive integer in each profile’s `senders` entry (default 131,072). A reorg can return included work to the first group. At either limit, the service keeps tracking existing evidence and rejects new work for that lane. Operators can read `awaiting_inclusion` and `outstanding` from PostgreSQL’s `lane_backlogs` by chain and sender.
+
 | GET result | Solver interpretation |
 |---|---|
 | `accepted` or `signed` | Durable request. Signing alone establishes no broadcast. |

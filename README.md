@@ -20,6 +20,8 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 ## Design
 
+Each chain/sender admits up to 4,096 requests awaiting inclusion. Included receipts count only toward the separate outstanding-request limit (131,072 by default). A stalled finality source can consume that larger allowance. Nonce ownership, fee ceilings and native-balance reservations still govern dispatch.
+
 The receipt worker polls pending hashes. The send worker repeats a receipt lookup only once the configured retry interval in blocks has elapsed.
 
 Startup requires a configured worker lane for each chain and sender with outstanding work or published finals. Before serving stored receipts, the sender rechecks the signed envelope and event log ordering. A lane freeze advances the GET revision of every request on that lane.

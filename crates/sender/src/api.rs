@@ -137,14 +137,11 @@ async fn admit(
     {
         return replay(&row, &body);
     }
-    let active:i64=sqlx::query_scalar("SELECT count(*) FROM intents WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking','included','disputed')")
-        .bind(&chain).bind(&address).fetch_one(&mut *tx).await?;
-    if active >= 4096 {
-        return Err(Error::Client(
-            http::StatusCode::TOO_MANY_REQUESTS,
-            "lane capacity reached",
-        ));
-    }
+    let (awaiting, outstanding) = sqlx::query_as(
+        "SELECT awaiting_inclusion,outstanding FROM lane_backlogs WHERE chain=$1 AND sender=$2 FOR UPDATE",
+    )
+    .bind(&chain).bind(&address).fetch_one(&mut *tx).await?;
+    check_capacity(awaiting, outstanding, lane.max_outstanding_requests)?;
     let ceiling = intent
         .execution_fee_ceiling_wei
         .unwrap_or(lane.ceiling)
@@ -160,6 +157,24 @@ async fn admit(
     tx.commit().await?;
     Ok(res)
 }
+/// An included receipt occupies observation capacity until the request reaches a terminal state.
+fn check_capacity(awaiting: i64, outstanding: i64, limit: u32) -> Result<(), Error> {
+    const MAX_AWAITING_INCLUSION: i64 = 4096;
+    if awaiting >= MAX_AWAITING_INCLUSION {
+        return Err(Error::Client(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            "lane capacity reached",
+        ));
+    }
+    if outstanding >= i64::from(limit) {
+        return Err(Error::Client(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            "lane outstanding request limit reached",
+        ));
+    }
+    Ok(())
+}
+
 async fn status(
     extract::State(s): extract::State<State>,
     extract::Path(id): extract::Path<uuid::Uuid>,
@@ -178,4 +193,22 @@ async fn status(
         FROM intents i JOIN sender_lanes l USING(chain,sender) WHERE id=$1")
         .bind(id).fetch_optional(&s.pool).await?.ok_or(Error::Client(http::StatusCode::NOT_FOUND,"unknown request"))?;
     Ok(axum::Json(row))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn send_and_observation_limits_are_independent() {
+        assert!(super::check_capacity(0, 4096, 131_072).is_ok());
+        assert!(super::check_capacity(4095, 131_071, 131_072).is_ok());
+        for (awaiting, total, limit) in [(4096, 4096, 131_072), (0, 131_072, 131_072), (0, 2, 2)] {
+            assert!(matches!(
+                super::check_capacity(awaiting, total, limit),
+                Err(super::Error::Client(
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    _
+                ))
+            ));
+        }
+    }
 }

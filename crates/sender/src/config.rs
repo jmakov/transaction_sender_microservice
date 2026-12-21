@@ -40,8 +40,13 @@ enum Finality {
 struct Account {
     address: primitives::Address,
     key_env: String,
+    #[serde(default = "default_max_outstanding_requests")]
+    max_outstanding_requests: u32,
     #[serde(with = "crate::model::wei")]
     fee_ceiling_wei: primitives::U256,
+}
+fn default_max_outstanding_requests() -> u32 {
+    131_072
 }
 
 /// Runtime capabilities for one chain/account pair. The signer and RPC URL stay private.
@@ -58,6 +63,7 @@ pub struct Lane {
     pub(crate) transaction_gas_limit: u64,
     pub(crate) send_window_ms: u32,
     pub(crate) max_broadcast_calls: i32,
+    pub(crate) max_outstanding_requests: u32,
 }
 /// Parse profiles and resolve only the environment entries they name. Validates the derived address.
 pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Result<Vec<Lane>> {
@@ -90,6 +96,10 @@ pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Resu
             .ok_or_eyre("surcharge overflow")?;
         let mut addresses = collections::HashSet::new();
         for a in p.senders {
+            eyre::ensure!(
+                a.max_outstanding_requests > 0,
+                "max_outstanding_requests must be positive"
+            );
             let key = env(&a.key_env).ok_or_eyre("missing signer setting")?;
             let signer: secp256k1::SecretKey = key
                 .strip_prefix("0x")
@@ -113,6 +123,7 @@ pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Resu
                 transaction_gas_limit: p.transaction_gas_limit,
                 send_window_ms: p.send_window_ms,
                 max_broadcast_calls: p.max_broadcast_calls,
+                max_outstanding_requests: a.max_outstanding_requests,
             });
         }
     }

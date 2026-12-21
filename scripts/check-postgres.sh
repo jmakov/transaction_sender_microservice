@@ -13,26 +13,31 @@ migrate() {
     --url 'postgres://sender:fixture-only@localhost/sender_test?sslmode=disable' --wait --wait-timeout 30s \
     --migrations-dir /db/migrations --no-dump-schema "$@"
 }
+fixture_sql() {
+  podman exec "$pg" psql -U sender -d sender_test -v ON_ERROR_STOP=1 -Atqc "$1"
+}
+rollback_to() {
+  local current
+  while true; do
+    current=$(fixture_sql "SELECT coalesce(max(version::bigint),0) FROM schema_migrations")
+    if (( current == $1 )); then return; fi
+    if (( current < $1 )); then echo "missing migration $1" >&2; return 1; fi
+    migrate rollback
+  done
+}
 migrate migrate
-migrate rollback
-migrate rollback
-migrate rollback
+rollback_to 0
 migrate migrate
 migrate status --exit-code
-migrate rollback
-migrate rollback
+rollback_to 20261221154952
 podman exec "$pg" psql -U sender -d sender_test -v ON_ERROR_STOP=1 \
   -c "INSERT INTO sender_lanes(chain,sender,start_nonce,frozen) VALUES ('fixture','fixture',0,true);
       INSERT INTO intents(id,idem_key,chain,sender,body,fee_ceiling,cutoff_ms,call_limit,revision)
       VALUES ('00000000-0000-0000-0000-000000000001','fixture','fixture','fixture','{}','0',0,1,7)" >/dev/null
 migrate migrate
-fixture_sql() {
-  podman exec "$pg" psql -U sender -d sender_test -v ON_ERROR_STOP=1 -Atqc "$1"
-}
 fixture_sql "UPDATE sender_lanes SET frozen=true WHERE chain='fixture'"
 [[ $(fixture_sql "SELECT i.revision+l.lane_revision FROM intents i JOIN sender_lanes l USING(chain,sender)") == 8 ]]
-migrate rollback
-migrate rollback
+rollback_to 20261221154952
 [[ $(fixture_sql "SELECT revision FROM intents WHERE idem_key='fixture'") == 8 ]]
 if output=$(migrate rollback 2>&1); then
   echo 'populated rollback unexpectedly succeeded' >&2
@@ -43,7 +48,7 @@ if [[ $output != *'rollback would destroy sender ownership or request history'* 
   exit 1
 fi
 migrate migrate
-migrate rollback
+rollback_to 20261221210246
 fixture_sql "UPDATE sender_lanes SET checkpoint='{\"height\":8,\"hash\":\"checkpoint\"}';
     INSERT INTO observations(request_id,evidence)
       SELECT i.id,v.evidence::jsonb FROM intents i CROSS JOIN (VALUES
@@ -52,6 +57,14 @@ fixture_sql "UPDATE sender_lanes SET checkpoint='{\"height\":8,\"hash\":\"checkp
         ('{\"finality\":\"finalized\",\"block_hash\":\"published\"}')) v(evidence)"
 migrate migrate
 [[ $(fixture_sql "SELECT string_agg(hash,',' ORDER BY height) FROM finalized_blocks") == published,checkpoint ]]
+[[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '1|1' ]]
+fixture_sql "UPDATE intents SET stage='included'"
+[[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '0|1' ]]
+fixture_sql "UPDATE intents SET stage='tracking'"
+[[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '1|1' ]]
+fixture_sql "UPDATE intents SET stage='disputed'"
+[[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '0|1' ]]
+rollback_to 20261221212102
 if output=$(migrate rollback 2>&1); then
   echo 'finalized evidence rollback unexpectedly succeeded' >&2
   exit 1
@@ -60,5 +73,7 @@ if [[ $output != *'rollback would destroy finalized block evidence'* ]]; then
   echo "$output" >&2
   exit 1
 fi
+migrate migrate
+[[ $(fixture_sql "SELECT awaiting_inclusion,outstanding FROM lane_backlogs") == '0|1' ]]
 migrate status --exit-code
 cargo +stable nextest run --workspace --lib --test cli --test workflow
