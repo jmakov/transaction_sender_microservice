@@ -95,10 +95,7 @@ async fn funds(
     latest: &rpc::Block,
 ) -> eyre::Result<Option<store::Funds>> {
     let f = l.rpc.block("finalized").await?;
-    let Some(at_f) = l.rpc.ancestor(latest.clone(), f.height()).await? else {
-        return Ok(None);
-    };
-    if at_f.hash != f.hash {
+    if !l.rpc.verifies_send_branch(l.chain, latest, &f).await? {
         return Ok(None);
     }
     let (nonce, pending, mined, balance) = tokio::try_join!(

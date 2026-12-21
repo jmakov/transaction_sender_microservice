@@ -1263,3 +1263,29 @@ async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
     assert_eq!(view["receipt"]["effectiveGasPrice"], "0xc");
     f.close().await
 }
+
+async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
+    let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    Ok(path)
+}
+
+#[tokio::test]
+async fn parent_rpc_count_for_two_send_passes_at_same_head() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").height = 33;
+    submit_and_send(&f, "one").await?;
+    let first = f.node.lock().expect("fixture").ancestor_reads;
+    submit_and_send(&f, "two").await?;
+    let total = f.node.lock().expect("fixture").ancestor_reads;
+    assert_eq!((first, total), (32, 32));
+    {
+        let mut node = f.node.lock().expect("fixture");
+        node.branched_at = 2;
+        node.branch = 1;
+    }
+    submit_and_send(&f, "changed-head").await?;
+    assert_eq!(f.node.lock().expect("fixture").ancestor_reads, 64);
+    f.close().await?;
+    Ok(())
+}

@@ -4,12 +4,20 @@ use alloy::eips::eip2718::Decodable2718;
 use alloy::{consensus, primitives};
 use eyre::OptionExt;
 use serde_json::json;
-use std::{collections, time};
+use std::{collections, sync, time};
+
+#[derive(PartialEq, Eq)]
+struct BranchProof {
+    chain: u64,
+    latest: (u64, primitives::B256),
+    finalized: (u64, primitives::B256),
+}
 
 #[derive(Clone)]
 pub(crate) struct Client {
     http: reqwest::Client,
     url: reqwest::Url,
+    send_branch: sync::Arc<sync::Mutex<Option<BranchProof>>>,
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -30,7 +38,11 @@ impl Client {
             .retry(reqwest::retry::never())
             .timeout(time::Duration::from_secs(5))
             .build()?;
-        Ok(Self { http, url })
+        Ok(Self {
+            http,
+            url,
+            send_branch: Default::default(),
+        })
     }
     pub async fn call<T: serde::de::DeserializeOwned>(
         &self,
@@ -88,6 +100,31 @@ impl Client {
             .await?
             .to())
     }
+    /// Reuse only a successful proof between the exact two block identities.
+    pub async fn verifies_send_branch(
+        &self,
+        chain: u64,
+        latest: &Block,
+        finalized: &Block,
+    ) -> eyre::Result<bool> {
+        let proof = BranchProof {
+            chain,
+            latest: (latest.height(), latest.hash),
+            finalized: (finalized.height(), finalized.hash),
+        };
+        if self.send_branch.lock().expect("proof cache lock").as_ref() == Some(&proof) {
+            return Ok(true);
+        }
+        let matches = self
+            .ancestor(latest.clone(), finalized.height())
+            .await?
+            .is_some_and(|block| block.hash == finalized.hash);
+        if matches {
+            *self.send_branch.lock().expect("proof cache lock") = Some(proof);
+        }
+        Ok(matches)
+    }
+
     /// Walk actual parent links to the requested height. A shorter head proves nothing.
     pub async fn ancestor(&self, mut head: Block, number: u64) -> eyre::Result<Option<Block>> {
         if head.height() < number {
