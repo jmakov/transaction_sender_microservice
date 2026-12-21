@@ -7,6 +7,7 @@ mod receipts;
 mod submission;
 
 pub use crate::store::DispatchPermit;
+pub(crate) use submission::{ReconciledAttempt, SendPass};
 
 impl config::RestoredLane {
     /// Estimate, sign or retry eligible work using the database restored for this lane.

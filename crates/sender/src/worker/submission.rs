@@ -24,9 +24,14 @@ pub(super) async fn send_once(restored: &config::RestoredLane) -> eyre::Result<(
     };
     // Queue ready preflights through the two local commits so a burst can progress in one
     // worker pass. The database enforces the same gate across recovery and competing passes.
-    let allocation = tokio::sync::Mutex::new(());
+    let pass = SendPass {
+        restored,
+        latest,
+        funds,
+        allocation: tokio::sync::Mutex::new(()),
+    };
     let results = stream::iter(rows)
-        .map(|row| process_intent(pool, l, &latest, &funds, &allocation, row))
+        .map(|row| pass.process(row))
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
@@ -36,83 +41,119 @@ pub(super) async fn send_once(restored: &config::RestoredLane) -> eyre::Result<(
     Ok(())
 }
 
-/// Estimate and sign a new intent, or reconcile the hash before retrying an existing attempt.
-async fn process_intent(
-    pool: &sqlx::PgPool,
-    lane: &config::Lane,
-    latest: &rpc::Block,
-    funds: &store::Funds,
-    allocation: &tokio::sync::Mutex<()>,
-    row: sqlx::postgres::PgRow,
-) -> eyre::Result<()> {
-    // The observer covers every pending hash. Only an eligible retry needs its own fresh lookup.
-    // The dispatch claim rechecks the head under lock if another worker advanced it meanwhile.
-    if let Some(sent_at) = row.try_get::<Option<String>, _>("retry_from")?
-        && latest
-            .height()
-            .checked_sub(sent_at.parse()?)
-            .is_none_or(|heads| heads < lane.retry_heads)
-    {
-        return Ok(());
+/// A reconciled account snapshot. Only the successful checkpoint path creates one.
+pub(crate) struct SendPass<'lane> {
+    restored: &'lane config::RestoredLane,
+    latest: rpc::Block,
+    funds: store::Funds,
+    allocation: tokio::sync::Mutex<()>,
+}
+
+/// A stored signature for which the fresh receipt check permits recovery.
+pub(crate) struct ReconciledAttempt<'pass> {
+    pass: &'pass SendPass<'pass>,
+    id: uuid::Uuid,
+}
+
+impl<'pass> ReconciledAttempt<'pass> {
+    /// Recover this row against the same head and fee policy that authorized the retry.
+    pub(crate) fn into_parts(self) -> (&'pass SendPass<'pass>, uuid::Uuid) {
+        (self.pass, self.id)
     }
-    let id: uuid::Uuid = row.try_get("id")?;
-    let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
-    let claim = async |attempt: Option<store::CommittedAttempt>| match attempt {
-        Some(attempt) => attempt.claim(pool, lane, &funds.retry_head).await,
-        None => Ok(None),
-    };
-    let gas_limit = lane.transaction_gas_limit.min(latest.gas_limit.to());
-    let permit = if row.try_get::<String, _>("stage")? == "accepted" {
-        let gas = match lane.rpc.estimate_gas(&intent).await {
-            Ok(gas) => gas,
-            Err(rpc::Error::Refused(3)) => {
-                return refuse_preflight(pool, id, "preflight_revert").await;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if model::Quote::padded_gas(gas) > u128::from(gas_limit) {
-            return refuse_preflight(pool, id, "gas_limit_exceeded").await;
+}
+
+impl SendPass<'_> {
+    /// Database and account for all transitions in this pass.
+    pub(crate) fn restored(&self) -> &config::RestoredLane {
+        self.restored
+    }
+
+    /// The checkpoint and branch tip rechecked at reservation and dispatch.
+    pub(crate) fn funds(&self) -> &store::Funds {
+        &self.funds
+    }
+
+    /// Enforce both the account policy and the observed block capacity.
+    pub(crate) fn gas_limit(&self) -> u64 {
+        self.restored
+            .config()
+            .transaction_gas_limit
+            .min(self.latest.gas_limit.to())
+    }
+
+    /// Base fee in wei per gas for this pass.
+    pub(crate) fn base_fee(&self) -> u128 {
+        self.latest.base_fee_per_gas.to()
+    }
+
+    /// Keep the first claim adjacent to its allocation, releasing the lock before HTTP.
+    async fn process(&self, row: sqlx::postgres::PgRow) -> eyre::Result<()> {
+        // Only an eligible retry needs its own lookup. Claim rechecks the head under lock.
+        if let Some(sent_at) = row.try_get::<Option<String>, _>("retry_from")?
+            && self
+                .latest
+                .height()
+                .checked_sub(sent_at.parse()?)
+                .is_none_or(|heads| heads < self.restored.config().retry_heads)
+        {
+            return Ok(());
         }
-        let tip = lane.rpc.priority_fee().await?;
-        let quote = model::Quote::new(gas, latest.base_fee_per_gas.to(), tip)?;
-        let _turn = allocation.lock().await;
-        claim(store::sign(pool, lane, id, &intent, &quote, funds).await?).await?
-    } else {
+        let permit = match row.try_get::<&str, _>("stage")? {
+            "accepted" => {
+                let accepted = store::signing::AcceptedIntent::from_row(self, &row)?;
+                let Some(ready) = accepted.preflight().await? else {
+                    return Ok(());
+                };
+                let _turn = self.allocation.lock().await;
+                let Some(attempt) = ready.commit().await? else {
+                    return Ok(());
+                };
+                attempt.claim().await?
+            }
+            "signed" | "tracking" => {
+                let Some(reconciled) = self.reconcile(&row).await? else {
+                    return Ok(());
+                };
+                let Some(attempt) = store::recover(reconciled).await? else {
+                    return Ok(());
+                };
+                attempt.claim().await?
+            }
+            _ => eyre::bail!("unexpected stored submission stage"),
+        };
+        if let Some(permit) = permit {
+            permit.send().await?;
+        }
+        Ok(())
+    }
+
+    /// A possibly sent transaction needs fresh evidence before its exact bytes can be retried.
+    async fn reconcile(
+        &self,
+        row: &sqlx::postgres::PgRow,
+    ) -> eyre::Result<Option<ReconciledAttempt<'_>>> {
+        let (pool, lane) = self.restored.parts();
+        let id = row.try_get("id")?;
+        let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
         let hash = row.try_get::<String, _>("hash")?.parse()?;
         if row.try_get::<i32, _>("calls")? > 0
             && let Some(raw) = lane.rpc.receipt(hash).await?
         {
             let Some(observation) = receipts::validate(pool, id, &intent, hash, raw).await? else {
-                return Ok(());
+                return Ok(None);
             };
             // Without a durable exclusion, a cached receipt requires a fresh branch check.
             if !observation.excluded {
                 let receipt = observation.receipt;
                 let block = lane
                     .rpc
-                    .ancestor(latest.clone(), receipt.block_number.to())
+                    .ancestor(self.latest.clone(), receipt.block_number.to())
                     .await?;
                 if block.is_none_or(|b| b.hash == receipt.block_hash) {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
-        claim(store::recover(pool, lane, id, gas_limit, latest.base_fee_per_gas.to()).await?)
-            .await?
-    };
-    if let Some(permit) = permit {
-        permit.send(pool).await?;
+        Ok(Some(ReconciledAttempt { pass: self, id }))
     }
-    Ok(())
-}
-async fn refuse_preflight(pool: &sqlx::PgPool, id: uuid::Uuid, reason: &str) -> eyre::Result<()> {
-    sqlx::query(
-        "UPDATE intents SET stage='refused', reason=$2, revision=revision+1
-        WHERE id=$1 AND stage='accepted'",
-    )
-    .bind(id)
-    .bind(reason)
-    .execute(pool)
-    .await?;
-    Ok(())
 }

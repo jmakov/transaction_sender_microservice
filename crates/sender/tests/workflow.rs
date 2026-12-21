@@ -31,8 +31,9 @@ fn block_id(chain: u64, height: u64, branch: u64) -> primitives::B256 {
     )
 }
 #[derive(Clone)]
-struct ReceiptGate {
-    hash: Value,
+struct RpcGate {
+    method: &'static str,
+    argument: Option<Value>,
     entered: sync::Arc<tokio::sync::Notify>,
     release: sync::Arc<tokio::sync::Notify>,
 }
@@ -40,7 +41,7 @@ struct ReceiptGate {
 struct Node {
     omit_finalized_transactions: bool,
     ambiguous_estimate: bool,
-    receipt_gate: Option<ReceiptGate>,
+    rpc_gate: Option<RpcGate>,
     estimate: u64,
     pinned_nonce_offset: u64,
     returned_receipt: Option<Value>,
@@ -72,7 +73,7 @@ impl Node {
             omit_finalized_transactions: false,
             ambiguous_estimate: false,
             estimate: 21_000,
-            receipt_gate: None,
+            rpc_gate: None,
             pinned_nonce_offset: 0,
             returned_receipt: None,
             ancestor_reads: 0,
@@ -233,10 +234,13 @@ async fn rpc(
     extract::State(node): extract::State<Shared>,
     axum::Json(req): axum::Json<Value>,
 ) -> (http::StatusCode, axum::Json<Value>) {
-    let gate = node.lock().expect("fixture lock").receipt_gate.clone();
+    let gate = node.lock().expect("fixture lock").rpc_gate.clone();
     if let Some(gate) = gate
-        && req["method"] == "eth_getTransactionReceipt"
-        && req["params"][0] == gate.hash
+        && req["method"] == gate.method
+        && gate
+            .argument
+            .as_ref()
+            .is_none_or(|arg| req["params"][0] == *arg)
     {
         gate.entered.notify_one();
         gate.release.notified().await;
@@ -1544,8 +1548,9 @@ async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Resul
     let f = LaneFixture::new(4).await?;
     let first = submit_and_send(&f, "ready").await?;
     let second = submit_and_send(&f, "stalled").await?;
-    let gate = ReceiptGate {
-        hash: get(&f.app, &second).await?["attempt_hashes"][0].clone(),
+    let gate = RpcGate {
+        method: "eth_getTransactionReceipt",
+        argument: Some(get(&f.app, &second).await?["attempt_hashes"][0].clone()),
         entered: Default::default(),
         release: Default::default(),
     };
@@ -1553,7 +1558,7 @@ async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Resul
         let mut node = f.node.lock().expect("fixture");
         node.mine();
         node.finalized = node.height;
-        node.receipt_gate = Some(gate.clone());
+        node.rpc_gate = Some(gate.clone());
     }
     let mut listener = sqlx::postgres::PgListener::connect_with(&f.pool).await?;
     listener.listen(&f.schema).await?;
@@ -2878,6 +2883,59 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
         );
     }
     f.close().await
+}
+
+#[tokio::test]
+async fn preflight_cannot_sign_or_refuse_a_different_stored_intent() -> eyre::Result<()> {
+    for gas in [21_000, 14_000_000] {
+        let f = LaneFixture::new(4).await?;
+        let path = post(&f.app, "preflight", intent("slow", address(KEY_A)?)).await?;
+        let gate = RpcGate {
+            method: "eth_estimateGas",
+            argument: None,
+            entered: Default::default(),
+            release: Default::default(),
+        };
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.estimate = gas;
+            node.rpc_gate = Some(gate.clone());
+        }
+
+        // Simulate a changed database row while the provider still holds the old request.
+        {
+            let pass = f.lane.send_once();
+            tokio::pin!(pass);
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                result = &mut pass => eyre::bail!("preflight did not reach gas estimation: {result:?}"),
+            }
+            sqlx::query("UPDATE intents SET body=jsonb_set(body,'{value}',to_jsonb('41'::text))")
+                .execute(&f.pool)
+                .await?;
+            gate.release.notify_one();
+            pass.await?;
+        }
+
+        let status = get(&f.app, &path).await?;
+        assert_eq!(status["stage"], "accepted");
+        assert_eq!(status["nonce"], Value::Null);
+        assert_eq!(status["broadcast_calls"], 0);
+        assert!(f.node.lock().expect("fixture").sends.is_empty());
+        // An older request can omit optional fields instead of storing an explicit null.
+        sqlx::query("UPDATE intents SET body=body-'execution_fee_ceiling_wei'-'send_deadline_ms'")
+            .execute(&f.pool)
+            .await?;
+        {
+            let mut node = f.node.lock().expect("fixture");
+            node.rpc_gate = None;
+            node.estimate = 21_000;
+        }
+        f.lane.send_once().await?;
+        assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 1);
+        f.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

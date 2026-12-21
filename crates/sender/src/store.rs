@@ -1,10 +1,12 @@
 //! Transaction boundaries for signing, dispatch ownership, expiry and receipt publication.
-use crate::{config, model, rpc};
+use crate::{config, rpc, worker};
 use alloy::{consensus::Transaction, primitives};
 use eyre::OptionExt;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
+
+pub(crate) mod signing;
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -139,23 +141,46 @@ pub async fn cover_surcharges(
     .await?)
 }
 
-/// An opaque attempt reference recovered from a committed row. A dispatch rechecks ownership.
-pub(crate) struct CommittedAttempt(uuid::Uuid);
-pub async fn recover(
-    pool: &sqlx::PgPool,
-    lane: &config::Lane,
+/// A durable attempt binds its request to the exact pass that signed or recovered it.
+///
+/// ```compile_fail,E0382
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn double_claim(attempt: store::CommittedAttempt<'_>) -> eyre::Result<()> {
+///     attempt.claim().await?;
+///     attempt.claim().await?;
+///     Ok(())
+/// }
+/// # fn main() {}
+/// ```
+pub(crate) struct CommittedAttempt<'pass> {
     id: uuid::Uuid,
-    gas_limit: u64,
-    base_fee: u128,
-) -> eyre::Result<Option<CommittedAttempt>> {
+    pass: &'pass worker::SendPass<'pass>,
+}
+
+/// Reopen a committed signature only after checking for an intervening receipt.
+///
+/// ```compile_fail,E0308
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn skip_reconciliation(id: uuid::Uuid) {
+///     store::recover(id).await;
+/// }
+/// # fn main() {}
+/// ```
+pub async fn recover(
+    attempt: worker::ReconciledAttempt<'_>,
+) -> eyre::Result<Option<CommittedAttempt<'_>>> {
+    let (pass, id) = attempt.into_parts();
+    let (pool, lane) = pass.restored().parts();
     let row = sqlx::query(
         "SELECT signed_bytes,execution_fee>least(fee_ceiling::numeric,$2::text::numeric) AS over_ceiling,
             native_hold < (body->>'value')::numeric + execution_fee + $3::text::numeric AS underfunded
-        FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
+        FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking') AND chain=$4 AND sender=$5",
     )
     .bind(id)
     .bind(lane.ceiling.to_string())
     .bind(lane.surcharge.to_string())
+    .bind(lane.chain.to_string())
+    .bind(lane.address.to_string())
     .fetch_optional(pool)
     .await?;
     let Some(row) = row else { return Ok(None) };
@@ -164,12 +189,12 @@ pub async fn recover(
         "waiting_for_fee_ceiling"
     } else if row.try_get("underfunded")? {
         "waiting_for_native_funds"
-    } else if signed.gas_limit() > gas_limit {
+    } else if signed.gas_limit() > pass.gas_limit() {
         "waiting_for_gas_limit"
-    } else if signed.max_fee_per_gas() < base_fee {
+    } else if signed.max_fee_per_gas() < pass.base_fee() {
         "waiting_for_base_fee"
     } else {
-        return Ok(Some(CommittedAttempt(id)));
+        return Ok(Some(CommittedAttempt { id, pass }));
     };
     sqlx::query(
         "UPDATE intents SET reason=$2,revision=revision+1
@@ -183,96 +208,14 @@ pub async fn recover(
     .await?;
     Ok(None)
 }
-/// Acquires the lane before the request. RPC I/O occurs outside this critical section.
-pub async fn sign(
-    pool: &sqlx::PgPool,
-    l: &config::Lane,
-    id: uuid::Uuid,
-    intent: &model::Intent,
-    quote: &model::Quote,
-    f: &Funds,
-) -> eyre::Result<Option<CommittedAttempt>> {
-    let mut tx = pool.begin().await?;
-    let lane = lock_lane(&mut tx, l).await?;
-    if lane.try_get::<bool, _>("frozen")?
-        || lane
-            .try_get::<Option<serde_json::Value>, _>("checkpoint")?
-            .as_ref()
-            != Some(&f.checkpoint)
-    {
-        return Ok(None);
-    }
-    let row=sqlx::query("SELECT fee_ceiling FROM intents WHERE id=$1 AND chain=$2 AND sender=$3 AND stage='accepted'
-        AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint FOR UPDATE")
-        .bind(id).bind(l.chain.to_string()).bind(l.address.to_string()).fetch_optional(&mut *tx).await?;
-    let Some(row) = row else { return Ok(None) };
-    let ceiling = row
-        .try_get::<String, _>("fee_ceiling")?
-        .parse::<primitives::U256>()?
-        .min(l.ceiling);
-    let hold = intent
-        .value
-        .checked_add(quote.execution())
-        .and_then(|n| n.checked_add(l.surcharge));
-    if quote.execution() > ceiling || hold.is_none() {
-        sqlx::query("UPDATE intents SET stage='refused',reason='fee_or_amount_exceeds_authorization', revision=revision+1 WHERE id=$1")
-            .bind(id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Ok(None);
-    }
-    let hold = hold.ok_or_eyre("checked hold unavailable")?;
-    let row=sqlx::query("WITH open_slots AS (
-        SELECT nonce,calls,native_hold FROM intents WHERE chain=$1 AND sender=$2 AND owned AND nonce >= $3::text::numeric
-    ), holds AS (
-        SELECT * FROM open_slots UNION ALL
-        SELECT nonce,calls,native_hold FROM intents WHERE chain=$1 AND sender=$2 AND owned AND stage<>'final' AND nonce < $3::text::numeric
-    )
-        SELECT coalesce(sum(native_hold),0)::text AS spent,
-        (min(nonce) FILTER (WHERE calls=0))::text AS first_unsent,
-        coalesce((SELECT min(candidate)::text FROM
-            (SELECT $3::text::numeric AS candidate UNION ALL SELECT nonce+1 FROM open_slots) candidates
-            WHERE NOT EXISTS (SELECT FROM open_slots i WHERE i.nonce=candidate)), $3) AS next
-        FROM holds")
-        .bind(l.chain.to_string()).bind(l.address.to_string()).bind(f.finalized_nonce.to_string()).fetch_one(&mut *tx).await?;
-    let used = row
-        .try_get::<String, _>("spent")?
-        .parse::<primitives::U256>()?;
-    if !f.surcharges_covered
-        || f.balance
-            .checked_sub(used)
-            .is_none_or(|available| available < hold)
-    {
-        sqlx::query("UPDATE intents SET reason='waiting_for_native_funds', revision=revision+1 WHERE id=$1 AND reason IS DISTINCT FROM 'waiting_for_native_funds'")
-            .bind(id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        return Ok(None);
-    }
-    let nonce = row.try_get::<String, _>("next")?.parse::<u64>()?;
-    // Both allocation and dispatch take this lane lock. Only a committed claim makes a
-    // lower reservation irrevocable. A free slot below an older reservation can still be filled.
-    let first_unsent = row
-        .try_get::<Option<String>, _>("first_unsent")?
-        .map(|n| n.parse::<u64>())
-        .transpose()?;
-    if first_unsent.is_some_and(|lower| lower < nonce) {
-        return Ok(None);
-    }
-    eyre::ensure!(nonce < u64::MAX, "nonce space exhausted");
-    let (bytes, hash) = quote.sign(intent, l, nonce)?;
-    sqlx::query("UPDATE intents SET stage='signed',reason=NULL,owned=true,nonce=$2::text::numeric,native_hold=$3::text::numeric,
-        signed_bytes=$4,hash=$5,execution_fee=$6::text::numeric,revision=revision+1 WHERE id=$1")
-        .bind(id).bind(nonce.to_string()).bind(hold.to_string()).bind(bytes).bind(hash.to_string()).bind(quote.execution().to_string()).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(Some(CommittedAttempt(id)))
-}
 
 /// The only value that can dispatch an envelope. Consuming it prevents a second call on the same claim.
 ///
 /// ```compile_fail,E0382
 /// use transaction_sender::worker;
-/// async fn send_twice(permit:worker::DispatchPermit<'_>, pool:&sqlx::PgPool) -> eyre::Result<()> {
-///     permit.send(pool).await?;
-///     permit.send(pool).await
+/// async fn send_twice(permit: worker::DispatchPermit<'_>) -> eyre::Result<()> {
+///     permit.send().await?;
+///     permit.send().await
 /// }
 /// ```
 pub struct DispatchPermit<'lane> {
@@ -281,15 +224,13 @@ pub struct DispatchPermit<'lane> {
     bytes: primitives::Bytes,
     hash: primitives::B256,
     deadline: std::time::Instant,
-    lane: &'lane config::Lane,
+    lane: &'lane config::RestoredLane,
 }
-impl CommittedAttempt {
-    pub async fn claim<'lane>(
-        self,
-        pool: &sqlx::PgPool,
-        l: &'lane config::Lane,
-        head: &RetryHead,
-    ) -> eyre::Result<Option<DispatchPermit<'lane>>> {
+impl<'pass> CommittedAttempt<'pass> {
+    /// Consume the attempt and spend one slot under the original lane and head.
+    pub async fn claim(self) -> eyre::Result<Option<DispatchPermit<'pass>>> {
+        let (pool, l) = self.pass.restored().parts();
+        let head = &self.pass.funds().retry_head;
         let mut tx = pool.begin().await?;
         let lane = lock_lane(&mut tx, l).await?;
         let checkpoint = lane.try_get::<serde_json::Value, _>("checkpoint")?;
@@ -313,7 +254,7 @@ impl CommittedAttempt {
                 WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
                   AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))
             RETURNING calls,signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
-            .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.height.to_string()).bind(l.retry_heads.to_string())
+            .bind(self.id).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.height.to_string()).bind(l.retry_heads.to_string())
             .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).bind(finalized_nonce.to_string()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         let bytes: Vec<u8> = row.try_get("signed_bytes")?;
@@ -323,25 +264,26 @@ impl CommittedAttempt {
             .checked_add(std::time::Duration::from_millis(remaining))
             .ok_or_eyre("deadline overflow")?;
         tx.commit().await?;
-        tracing::info!(id=%self.0,chain=l.chain,%hash,event="dispatch.claimed");
+        tracing::info!(id=%self.id,chain=l.chain,%hash,event="dispatch.claimed");
         Ok(Some(DispatchPermit {
-            id: self.0,
+            id: self.id,
             call_number: row.try_get("calls")?,
             bytes: bytes.into(),
             hash,
             deadline,
-            lane: l,
+            lane: self.pass.restored(),
         }))
     }
 }
 impl<'lane> DispatchPermit<'lane> {
     /// Consume the authorization at the transport boundary, including the last deadline check.
     pub(crate) fn into_request(self) -> Option<(&'lane rpc::Client, primitives::Bytes)> {
-        (std::time::Instant::now() < self.deadline).then_some((&self.lane.rpc, self.bytes))
+        (std::time::Instant::now() < self.deadline).then_some((&self.lane.config().rpc, self.bytes))
     }
 
     /// Begin the single authorized RPC call while this request can still be dispatched.
-    pub async fn send(self, pool: &sqlx::PgPool) -> eyre::Result<()> {
+    pub async fn send(self) -> eyre::Result<()> {
+        let (pool, _) = self.lane.parts();
         let (id, call_number, hash) = (self.id, self.call_number, self.hash);
         let Some(reply) = rpc::broadcast(self).await else {
             return Ok(());

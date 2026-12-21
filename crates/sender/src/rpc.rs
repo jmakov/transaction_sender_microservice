@@ -21,8 +21,8 @@ pub(crate) struct BranchProof {
 ///
 /// ```no_run
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
-/// async fn dispatch(permit: store::DispatchPermit<'_>, pool: &sqlx::PgPool) -> eyre::Result<()> {
-///     permit.send(pool).await
+/// async fn dispatch(permit: store::DispatchPermit<'_>) -> eyre::Result<()> {
+///     permit.send().await
 /// }
 /// # fn main() {}
 /// ```

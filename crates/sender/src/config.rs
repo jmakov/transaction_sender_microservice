@@ -53,11 +53,19 @@ fn default_max_outstanding_requests() -> u32 {
 }
 
 /// Runtime capabilities for one chain/account pair. The signer and RPC URL stay private.
+///
+/// ```compile_fail,E0308
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// fn extract_key(profile: &config::Lane) -> &secp256k1::SecretKey {
+///     &profile.signer
+/// }
+/// # fn main() {}
+/// ```
 pub(crate) struct Lane {
     pub(crate) name: String,
     pub(crate) chain: u64,
     pub(crate) address: primitives::Address,
-    pub(crate) signer: secp256k1::SecretKey,
+    pub(crate) signer: crate::store::signing::Signer,
     pub(crate) rpc: crate::rpc::Client,
     pub(crate) ceiling: primitives::U256,
     pub(crate) surcharge: primitives::U256,
@@ -141,7 +149,7 @@ pub fn lanes(
                 name: p.name.clone(),
                 chain: p.chain_id,
                 address: a.address,
-                signer,
+                signer: signer.into(),
                 rpc: rpc.clone(),
                 ceiling: a.fee_ceiling_wei,
                 surcharge,
