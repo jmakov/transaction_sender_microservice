@@ -9,7 +9,10 @@ fn sender() -> process::Command {
 
 #[test]
 fn usage_and_version_work_without_service_configuration() -> eyre::Result<()> {
-    let help = sender().arg("--help").output()?;
+    let help = sender()
+        .env("DATABASE_URL", "private-fixture-url")
+        .arg("--help")
+        .output()?;
     assert!(help.status.success());
     let usage = String::from_utf8(help.stdout)?;
     for expected in [
@@ -17,10 +20,12 @@ fn usage_and_version_work_without_service_configuration() -> eyre::Result<()> {
         "127.0.0.1:8080",
         "SENDER_LISTEN",
         "SENDER_NETWORKS",
+        "--database-url",
         "DATABASE_URL",
     ] {
         assert!(usage.contains(expected), "{usage}");
     }
+    assert!(!usage.contains("private-fixture-url"));
 
     let version = sender().arg("--version").output()?;
     assert!(version.status.success());
@@ -38,7 +43,9 @@ fn usage_and_version_work_without_service_configuration() -> eyre::Result<()> {
 #[test]
 fn listener_precedence_and_loopback_guard_apply_before_service_startup() -> eyre::Result<()> {
     let mut from_env = sender();
-    from_env.env("SENDER_LISTEN", "0.0.0.0:9000");
+    from_env
+        .env("DATABASE_URL", "postgres:///fixture")
+        .env("SENDER_LISTEN", "0.0.0.0:9000");
     let rejected = from_env.output()?;
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8(rejected.stderr)?.contains("trusted solver API requires loopback"));
@@ -53,5 +60,19 @@ fn listener_precedence_and_loopback_guard_apply_before_service_startup() -> eyre
         .output()?;
     assert_eq!(rejected.status.code(), Some(2));
     assert!(String::from_utf8(rejected.stderr)?.contains("trusted solver API requires loopback"));
+    Ok(())
+}
+
+#[test]
+fn database_url_can_be_supplied_without_an_environment_variable() -> eyre::Result<()> {
+    let missing = sender().output()?;
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8(missing.stderr)?.contains("--database-url <URL>"));
+
+    let configured = sender()
+        .args(["--database-url", "postgres:///fixture"])
+        .output()?;
+    assert_eq!(configured.status.code(), Some(1));
+    assert!(String::from_utf8(configured.stderr)?.contains("SENDER_NETWORKS required"));
     Ok(())
 }

@@ -799,7 +799,8 @@ async fn start(
     drop(socket);
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_transaction-sender"))
         .env_clear()
-        .env("DATABASE_URL", db)
+        .env("DATABASE_URL", "invalid-fallback")
+        .args(["--database-url", db])
         .env("SENDER_LISTEN", addr.to_string())
         .env("SENDER_NETWORKS", profile)
         .env("FIXTURE_KEY", KEY_A)

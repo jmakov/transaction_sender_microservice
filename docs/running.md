@@ -17,7 +17,7 @@ The local stack uses PostgreSQL 17. Run the dbmate migrations before startup. Hi
 Use two local test EVM nodes supporting type-2 transactions, finalized headers, `eth_maxPriorityFeePerGas`, hash-pinned account queries (EIP-1898) and historical block retrieval. Fund the dedicated test accounts before starting. Configure the private keys in the named environment variables and set `ACCOUNT` below to the derived 0x-prefixed address. The same address can own an independent nonce lane on each chain. Additional entries in either `senders` array enable more accounts.
 
 ```sh
-export DATABASE_URL='postgres://sender:local-test@127.0.0.1:5432/sender_test?sslmode=disable'
+test_db_url='postgres://sender:local-test@127.0.0.1:5432/sender_test?sslmode=disable'
 export SLOW_RPC=http://127.0.0.1:8545 FAST_RPC=http://127.0.0.1:8546
 # Set ACCOUNT and LOCAL_TEST_KEY from your local simulator.
 export SENDER_NETWORKS="$(cat <<EOF
@@ -30,11 +30,11 @@ export SENDER_NETWORKS="$(cat <<EOF
 ]
 EOF
 )"
-dbmate --no-dump-schema migrate
-cargo +stable run -p transaction-sender -- --listen 127.0.0.1:8080
+dbmate --url "$test_db_url" --no-dump-schema migrate
+cargo +stable run -p transaction-sender -- --database-url "$test_db_url" --listen 127.0.0.1:8080
 ```
 
-`--listen` overrides `SENDER_LISTEN` and defaults to `127.0.0.1:8080` when both are absent. Both accept loopback addresses only. RPC endpoints and private keys come from the environment variables named by `rpc_env` and `key_env` in each profile.
+`--database-url` takes precedence over `DATABASE_URL`. Use the environment form to keep credentials out of process arguments. `--listen` overrides `SENDER_LISTEN` and defaults to `127.0.0.1:8080` when both are absent. Both listener settings accept loopback addresses only. RPC endpoints and private keys come from the environment variables named by `rpc_env` and `key_env` in each profile.
 
 Only the trusted solver should have local write access. RPC URLs, signing keys, signed envelopes and database backups require the same access boundary as the sender. A restored or incomplete database requires manual reconciliation against every possibly published nonce before starting the process. The service assumes complete local ownership history. Before it opens the listener or starts workers, it checks stored included and final receipts against their signed envelopes. This local check reads 64 projections per batch. A mismatch marks the request disputed and freezes its lane. Older canonical or final records that lack the inclusion block’s base fee return to provisional `included` with `reason: rechecking_block_fee`. The observer uses the saved receipt and block history to re-establish the milestone. This works even if the receipt endpoint now returns null. A deconfigured lane needs its RPC profile restored for this recheck.
 
