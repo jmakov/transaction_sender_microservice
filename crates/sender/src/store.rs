@@ -134,6 +134,7 @@ pub async fn sign(
 /// ```
 pub struct DispatchPermit<'lane> {
     id: uuid::Uuid,
+    call_number: i32,
     bytes: primitives::Bytes,
     hash: primitives::B256,
     deadline: std::time::Instant,
@@ -165,7 +166,7 @@ impl CommittedAttempt {
             AND nonce >= $8::text::numeric AND (calls>0 OR nonce-$8::text::numeric = (SELECT count(*) FROM intents p
                 WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
                   AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))
-            RETURNING signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
+            RETURNING calls,signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
             .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.to_string()).bind(l.retry_heads.to_string())
             .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).bind(finalized_nonce.to_string()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
@@ -179,6 +180,7 @@ impl CommittedAttempt {
         tracing::info!(id=%self.0,chain=l.chain,%hash,event="dispatch.claimed");
         Ok(Some(DispatchPermit {
             id: self.0,
+            call_number: row.try_get("calls")?,
             bytes: bytes.into(),
             hash,
             deadline,
@@ -199,8 +201,19 @@ impl DispatchPermit<'_> {
             .await
         {
             Ok(h) if h == self.hash => {
-                sqlx::query("UPDATE intents SET reason='rpc_acknowledged',revision=revision+1 WHERE id=$1 AND stage='tracking' AND calls<call_limit AND reason='dispatch_outcome_unknown'")
-                    .bind(self.id).execute(pool).await?;
+                // A late reply still identifies its own call even after a retry, receipt or dispute.
+                sqlx::query(
+                    "WITH acknowledged AS (
+                        UPDATE intents SET revision=revision+1, reason=CASE
+                            WHEN calls=$2 AND stage='tracking' AND reason='dispatch_outcome_unknown'
+                            THEN 'rpc_acknowledged' ELSE reason END
+                        WHERE id=$1 RETURNING id)
+                     INSERT INTO observations(request_id,evidence) SELECT id,$3 FROM acknowledged",
+                )
+                .bind(self.id)
+                .bind(self.call_number)
+                .bind(json!({"submission":"rpc_acknowledged","broadcast_call":self.call_number,"transaction_hash":h}))
+                .execute(pool).await?;
             }
             Ok(h) => {
                 dispute(

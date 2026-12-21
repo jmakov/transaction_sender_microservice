@@ -55,6 +55,8 @@ A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET tha
 | `expired_before_broadcast` or `refused` | No dispatch claim committed. The request keeps its ID. A never-dispatched nonce can be reassigned. |
 | `disputed` or `lane_frozen: true` | Contradictory evidence or unexplained nonce ownership requires reconciliation. Inspect retained evidence. Other lanes continue. |
 
+A matching RPC reply adds a `submission: rpc_acknowledged` entry to `history` with its one-based `broadcast_call` and `transaction_hash`, even if the retry budget is exhausted. This acknowledges receipt by the RPC node. Block inclusion requires a receipt. A missing acknowledgment leaves delivery unknown, including for sends made before this evidence was recorded.
+
 `revision` increases on persisted request changes and lane freeze transitions. Polling clients can compare it with the previous GET. `lane_revision` identifies the shared lane change. The send deadline is time-based and can elapse between revisions.
 
 While a lane is frozen, the observer continues checking other dispatched hashes against the stored finalized checkpoint. It can publish provisional canonical inclusion or retraction. New sends and new final receipts require an unfrozen lane.

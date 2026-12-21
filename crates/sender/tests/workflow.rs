@@ -1098,6 +1098,21 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
     worker::send_once(&f.pool, &f.lane).await?;
     let before = get(&f.app, &id).await?;
+    assert_eq!(before["reason"], "attempt_budget_exhausted");
+    assert_eq!(before["history"], json!([]));
+
+    // Both requests have one dispatch slot. Only the second RPC reply reaches the sender.
+    let acknowledged = submit_and_send(&f, "acknowledged").await?;
+    let view = get(&f.app, &acknowledged).await?;
+    assert_eq!(view["reason"], "attempt_budget_exhausted");
+    assert_eq!(view["active_sends"], false);
+    assert_eq!(view["receipt"], Value::Null);
+    assert_eq!(
+        view["history"],
+        json!([{
+            "submission":"rpc_acknowledged", "broadcast_call":1, "transaction_hash":view["attempt_hashes"][0]
+        }])
+    );
     let old: String = sqlx::query_scalar("SELECT checkpoint->>'hash' FROM sender_lanes")
         .fetch_one(&f.pool)
         .await?;
