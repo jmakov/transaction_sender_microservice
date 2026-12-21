@@ -35,6 +35,7 @@ struct Node {
     ancestor_reads: usize,
     missing_parent: Option<u64>,
     gas_limit: u64,
+    block_fee_override: Option<(u64, u128)>,
     balance_wei: u64,
     chain: u64,
     height: u64,
@@ -58,6 +59,7 @@ impl Node {
             ancestor_reads: 0,
             missing_parent: None,
             gas_limit: 2_000_000,
+            block_fee_override: None,
             balance_wei: 1_000_000_000_000_000_000,
             chain,
             height: 1,
@@ -85,8 +87,12 @@ impl Node {
         )
     }
     fn block(&self, n: u64) -> Value {
+        let base_fee = self
+            .block_fee_override
+            .filter(|(height, _)| *height == n)
+            .map_or(5, |(_, fee)| fee);
         json!({"number":format!("{n:#x}"),"hash":self.hash(n),
-        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":"0x5","gasLimit":format!("{:#x}",self.gas_limit),
+        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":format!("{base_fee:#x}"),"gasLimit":format!("{:#x}",self.gas_limit),
         "transactions":self.mined.iter().filter(|(h,..)|*h==n).map(|t|t.3).collect::<Vec<_>>()})
     }
     fn mine(&mut self) {
@@ -1170,5 +1176,90 @@ async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::
         assert_eq!(n.sends.len(), 2);
         assert_eq!(n.sends[0], n.sends[1]);
     }
+    f.close().await
+}
+
+#[tokio::test]
+async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "wrong-price", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let sent = get(&f.app, &id).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+        let mut r = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        assert_eq!(r["effectiveGasPrice"], "0x7");
+        r["effectiveGasPrice"] = json!("0x8");
+        n.returned_receipt = Some(r);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let observed = get(&f.app, &id).await?;
+    assert_eq!(observed["stage"], "disputed");
+    assert_eq!(observed["reason"], "receipt_fee_conflict");
+    assert_eq!(observed["lane_frozen"], true);
+    f.close().await
+}
+
+#[tokio::test]
+async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "legacy-fee", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let old = get(&f.app, &id).await?;
+    assert_eq!(old["stage"], "final");
+    // Earlier senders kept the block hash and milestone without its base fee.
+    sqlx::query("UPDATE observations SET evidence=evidence-'base_fee_per_gas' WHERE evidence ? 'base_fee_per_gas'")
+        .execute(&f.pool).await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let awaiting = get(&app, &id).await?;
+    assert_eq!(awaiting["stage"], "included");
+    assert_eq!(awaiting["reason"], "rechecking_block_fee");
+    assert_eq!(awaiting["active_sends"], false);
+    assert_eq!(awaiting["receipt"], old["receipt"]);
+    assert_eq!(awaiting["lane_frozen"], false);
+    // Receipt endpoint may no longer retain the transaction.
+    f.node.lock().expect("fixture").hide_receipts = true;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&app, &id).await?["stage"], "final");
+    let still_final = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&still_final, &id).await?["stage"], "final");
+    f.close().await
+}
+
+#[tokio::test]
+async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "clipped-tip", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let sent = get(&f.app, &id).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        let tx = consensus::TxEnvelope::decode_2718(&mut n.sends[0].as_ref())?;
+        assert_eq!(tx.max_fee_per_gas(), 12);
+        assert_eq!(tx.max_priority_fee_per_gas(), Some(2));
+        n.mine();
+        n.block_fee_override = Some((n.height, 11));
+        n.height += 1;
+        n.finalized = n.height;
+        let mut r = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        r["effectiveGasPrice"] = json!("0xc");
+        n.returned_receipt = Some(r);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &id).await?;
+    assert_eq!(view["stage"], "final");
+    assert_eq!(view["receipt"]["effectiveGasPrice"], "0xc");
     f.close().await
 }

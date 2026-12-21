@@ -202,15 +202,24 @@ pub(crate) fn signed_envelope(mut bytes: &[u8]) -> eyre::Result<consensus::TxEnv
 }
 impl Receipt {
     /// Check the receipt against the actual envelope kept before dispatch, including on restart.
-    pub fn matches_envelope(&self, bytes: &[u8]) -> eyre::Result<bool> {
-        let tx = signed_envelope(bytes)?;
-        Ok(tx.tx_hash() == &self.transaction_hash
+    pub fn matches_envelope(&self, tx: &consensus::TxEnvelope) -> bool {
+        tx.tx_hash() == &self.transaction_hash
             && self.tx_type.is_none_or(|t| t.to::<u64>() == 2)
             && self.contract_address.is_none()
             && self.gas_used.to::<u64>() <= tx.gas_limit()
             && !self.gas_used.is_zero()
             && self.gas_used <= self.cumulative_gas_used
-            && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas())
+            && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas()
+    }
+
+    pub fn matches_block_fee(&self, tx: &consensus::TxEnvelope, base: primitives::U128) -> bool {
+        let base = base.to::<u128>();
+        let max = tx.max_fee_per_gas();
+        // Room bounds the addition even for the largest representable fee cap.
+        max.checked_sub(base).is_some_and(|room| {
+            tx.max_priority_fee_per_gas()
+                .is_some_and(|tip| self.effective_gas_price.to::<u128>() == base + room.min(tip))
+        })
     }
 
     /// Keep provider extensions as private evidence. Expose typed receipt and log fields to clients.

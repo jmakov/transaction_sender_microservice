@@ -433,7 +433,7 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 l,
                 id,
                 &r,
-                canonical,
+                block,
                 final_anchor.is_some(),
                 final_anchor.unwrap_or(latest_hash),
             )
