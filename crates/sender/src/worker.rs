@@ -244,11 +244,12 @@ async fn funds(
     pool: &sqlx::PgPool,
     l: &config::Lane,
     latest: &rpc::Block,
+    previous_tip: Option<&str>,
 ) -> eyre::Result<Option<store::Funds>> {
     let f = l.rpc.block("finalized").await?;
-    if !l.rpc.verifies_send_branch(l.chain, latest, &f).await? {
+    let Some(path) = l.rpc.verified_send_path(l.chain, latest, &f).await? else {
         return Ok(None);
-    }
+    };
     let (nonce, balance, pending, mined) = tokio::try_join!(
         l.rpc.pinned_nonce(l.address, f.at()),
         finalized_balance(l, &f),
@@ -276,6 +277,18 @@ async fn funds(
         tx.commit().await?;
         return Ok(None);
     }
+    let mut retry_head = store::RetryHead {
+        height: latest.height(),
+        hash: latest.hash,
+    };
+    let stored_tip = row.try_get::<Option<String>, _>("retry_tip")?;
+    if stored_tip != Some(latest.hash.to_string()) {
+        // A competing pass can finish its RPC reads after a newer view has committed.
+        if stored_tip.as_deref() != previous_tip {
+            return Ok(None);
+        }
+        retry_head = save_retry_path(&mut tx, l, retry_head, &path).await?;
+    }
     if row.try_get::<Option<String>, _>("start_nonce")?.is_none() {
         sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric,verified_owner_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string()).bind(l.address.to_string()).bind(nonce.to_string()).execute(&mut *tx).await?;
@@ -285,23 +298,70 @@ async fn funds(
         finalized_nonce: nonce,
         balance,
         checkpoint,
+        retry_head,
     }))
+}
+
+/// Under the lane lock, rebase affected retries only when hashes prove a fork.
+async fn save_retry_path(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    lane: &config::Lane,
+    latest: store::RetryHead,
+    path: &rpc::SendPath,
+) -> eyre::Result<store::RetryHead> {
+    let chain = lane.chain.to_string();
+    let sender = lane.address.to_string();
+    let older: Option<sqlx::types::Json<rpc::SendPath>> =
+        sqlx::query_scalar("SELECT retry_path FROM sender_lanes WHERE chain=$1 AND sender=$2")
+            .bind(&chain)
+            .bind(&sender)
+            .fetch_one(&mut **tx)
+            .await?;
+    if let Some(older) = older {
+        if older.get(&latest.height) == Some(&latest.hash) {
+            // A lagging RPC can still accept new work. Catch-up must not spend its retries.
+            let (&height, &hash) = older
+                .last_key_value()
+                .expect("path contains the observed head");
+            return Ok(store::RetryHead { height, hash });
+        }
+        if let Some((&fork_height, _)) = path
+            .iter()
+            .find(|(h, hash)| older.get(h).is_some_and(|old| old != *hash))
+        {
+            sqlx::query("UPDATE intents SET retry_from_head=$4::text::numeric
+                WHERE chain=$1 AND sender=$2 AND stage IN ('tracking','included') AND calls<call_limit
+                AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
+                AND coalesce(retry_from_head,last_send_head)>=$3::text::numeric")
+                .bind(&chain).bind(&sender).bind(fork_height.to_string()).bind(latest.height.to_string())
+                .execute(&mut **tx).await?;
+        }
+    }
+    sqlx::query("UPDATE sender_lanes SET retry_tip=$3,retry_path=$4 WHERE chain=$1 AND sender=$2")
+        .bind(chain)
+        .bind(sender)
+        .bind(latest.hash.to_string())
+        .bind(sqlx::types::Json(path))
+        .execute(&mut **tx)
+        .await?;
+    Ok(latest)
 }
 
 /// Run one bounded pass. Transport failures preserve ownership, budget and stored bytes.
 pub async fn send_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
     store::expire(pool, l).await?;
-    let rows=sqlx::query("SELECT id,stage,body,hash,calls,last_send_head::text FROM intents WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
-        AND NOT EXISTS (SELECT FROM sender_lanes l WHERE (l.chain,l.sender)=(intents.chain,intents.sender)
-           AND intents.nonce<(l.checkpoint->>'nonce')::numeric)
+    let rows=sqlx::query("SELECT id,stage,body,hash,calls,coalesce(retry_from_head,last_send_head)::text AS retry_from,retry_tip
+        FROM intents JOIN sender_lanes USING (chain,sender) WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
+        AND (nonce < (checkpoint->>'nonce')::numeric) IS NOT TRUE
         AND calls<call_limit AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY cutoff_ms,id")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_all(pool).await?;
-    if rows.is_empty() {
+    let Some(first) = rows.first() else {
         return Ok(());
-    }
+    };
+    let previous_tip: Option<&str> = first.try_get("retry_tip")?;
     eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
     let latest = l.rpc.block("latest").await?;
-    let Some(funds) = funds(pool, l, &latest).await? else {
+    let Some(funds) = funds(pool, l, &latest, previous_tip).await? else {
         return Ok(());
     };
     // Queue ready preflights through the two local commits so a burst can progress in one
@@ -329,7 +389,7 @@ async fn process_intent(
 ) -> eyre::Result<()> {
     // The observer covers every pending hash. Only an eligible retry needs its own fresh lookup.
     // The dispatch claim rechecks the head under lock if another worker advanced it meanwhile.
-    if let Some(sent_at) = row.try_get::<Option<String>, _>("last_send_head")?
+    if let Some(sent_at) = row.try_get::<Option<String>, _>("retry_from")?
         && latest
             .height()
             .checked_sub(sent_at.parse()?)
@@ -340,7 +400,7 @@ async fn process_intent(
     let id: uuid::Uuid = row.try_get("id")?;
     let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
     let claim = async |attempt: Option<store::CommittedAttempt>| match attempt {
-        Some(attempt) => attempt.claim(pool, lane, latest.height()).await,
+        Some(attempt) => attempt.claim(pool, lane, &funds.retry_head).await,
         None => Ok(None),
     };
     let gas_limit = lane.transaction_gas_limit.min(latest.gas_limit.to());

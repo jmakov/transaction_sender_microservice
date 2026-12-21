@@ -6,11 +6,14 @@ use eyre::OptionExt;
 use serde_json::json;
 use std::{collections, sync, time};
 
-#[derive(PartialEq, Eq)]
+/// Hash at each height between a send pass's verified finalized and latest heads.
+pub(crate) type SendPath = collections::BTreeMap<u64, primitives::B256>;
+
 struct BranchProof {
     chain: u64,
     latest: (u64, primitives::B256),
     finalized: (u64, primitives::B256),
+    path: sync::Arc<SendPath>,
 }
 
 #[derive(Clone)]
@@ -101,28 +104,37 @@ impl Client {
             .to())
     }
     /// Reuse only a successful proof between the exact two block identities.
-    pub async fn verifies_send_branch(
+    pub async fn verified_send_path(
         &self,
         chain: u64,
         latest: &Block,
         finalized: &Block,
-    ) -> eyre::Result<bool> {
-        let proof = BranchProof {
+    ) -> eyre::Result<Option<sync::Arc<SendPath>>> {
+        let tip = (latest.height(), latest.hash);
+        let anchor = (finalized.height(), finalized.hash);
+        if let Some(proof) = self.send_branch.lock().expect("proof cache lock").as_ref()
+            && (proof.chain, proof.latest, proof.finalized) == (chain, tip, anchor)
+        {
+            return Ok(Some(proof.path.clone()));
+        }
+        let mut path = SendPath::new();
+        let mut block = latest.clone();
+        while block.height() > finalized.height() {
+            path.insert(block.height(), block.hash);
+            block = self.parent(block.parent_hash, block.height()).await?;
+        }
+        if (block.height(), block.hash) != anchor {
+            return Ok(None);
+        }
+        path.insert(block.height(), block.hash);
+        let path = sync::Arc::new(path);
+        *self.send_branch.lock().expect("proof cache lock") = Some(BranchProof {
             chain,
-            latest: (latest.height(), latest.hash),
-            finalized: (finalized.height(), finalized.hash),
-        };
-        if self.send_branch.lock().expect("proof cache lock").as_ref() == Some(&proof) {
-            return Ok(true);
-        }
-        let matches = self
-            .ancestor(latest.clone(), finalized.height())
-            .await?
-            .is_some_and(|block| block.hash == finalized.hash);
-        if matches {
-            *self.send_branch.lock().expect("proof cache lock") = Some(proof);
-        }
-        Ok(matches)
+            latest: tip,
+            finalized: anchor,
+            path: path.clone(),
+        });
+        Ok(Some(path))
     }
 
     /// Walk actual parent links to the requested height. A shorter head proves nothing.

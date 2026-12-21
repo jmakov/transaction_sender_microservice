@@ -92,5 +92,18 @@ if output=$(migrate rollback 2>&1); then
 fi
 [[ $output == *'rollback would discard chain quarantine'* ]]
 migrate migrate
+fixture_sql "INSERT INTO intents(id,idem_key,chain,sender,body,fee_ceiling,cutoff_ms,call_limit,
+    stage,nonce,owned,signed_bytes,hash,calls,last_send_head,retry_from_head) VALUES
+    ('00000000-0000-0000-0000-000000000002','retry','healthy','other','{}','0',9223372036854775807,
+    4,'tracking',0,true,'fixture','fixture',1,5,8)"
+if output=$(migrate rollback 2>&1); then
+  echo 'active retry interval rollback unexpectedly succeeded' >&2
+  exit 1
+fi
+[[ $output == *'rollback would shorten an active retry interval'* ]]
+fixture_sql "UPDATE intents SET cutoff_ms=0 WHERE idem_key='retry'"
+migrate rollback
+[[ $(fixture_sql "SELECT calls,last_send_head FROM intents WHERE idem_key='retry'") == '1|5' ]]
+migrate migrate
 migrate status --exit-code
 cargo +stable nextest run --workspace --lib --test cli --test openapi --test workflow

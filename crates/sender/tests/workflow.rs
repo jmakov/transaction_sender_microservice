@@ -348,6 +348,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221213618_share_finalized_history.sql"),
         include_str!("../../../db/migrations/20261221213846_index_receipt_polling.sql"),
         include_str!("../../../db/migrations/20261221221658_bound_nonce_reconciliation.sql"),
+        include_str!("../../../db/migrations/20261221221719_track_retry_branch.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -368,6 +369,19 @@ struct LaneFixture {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 impl LaneFixture {
+    fn configured_lane(rpc: &str, max_calls: i32) -> eyre::Result<config::Lane> {
+        let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
+            "retry_heads":2,"max_broadcast_calls":max_calls,
+            "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000000"}]}]);
+        config::lanes(&profile.to_string(), |key| match key {
+            "RPC" => Some(rpc.to_owned()),
+            "KEY" => Some(KEY_A.to_owned()),
+            _ => None,
+        })?
+        .pop()
+        .ok_or_eyre("fixture requires one lane")
+    }
+
     async fn new(max_calls: i32) -> eyre::Result<Self> {
         let url = local_url()?;
         let schema = format!("fixture_{}", uuid::Uuid::new_v4().simple());
@@ -379,16 +393,8 @@ impl LaneFixture {
         let pool = open(&url, &schema).await?;
         migrate(&pool).await?;
         let (node, rpc, server) = serve(31337).await?;
-        let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
-            "retry_heads":2,"max_broadcast_calls":max_calls,
-            "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000000"}]}]);
-        let lanes = config::lanes(&profile.to_string(), |key| match key {
-            "RPC" => Some(rpc.clone()),
-            "KEY" => Some(KEY_A.to_owned()),
-            _ => None,
-        })?;
-        let lane = lanes[0].clone();
-        let app = api::router(pool.clone(), lanes).await?;
+        let lane = Self::configured_lane(&rpc, max_calls)?;
+        let app = api::router(pool.clone(), vec![lane.clone()]).await?;
         Ok(Self {
             rpc_url: rpc,
             pool,
@@ -2408,4 +2414,46 @@ async fn parent_rpc_count_for_two_send_passes_at_same_head() -> eyre::Result<()>
     assert_eq!(f.node.lock().expect("fixture").ancestor_reads, 64);
     f.close().await?;
     Ok(())
+}
+#[tokio::test]
+async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").height = 10;
+    let path = submit_and_send(&f, "fork-retry").await?;
+    let original = get(&f.app, &path).await?;
+    f.node.lock().expect("fixture").pool.clear();
+    for height in [6, 7, 8] {
+        f.node.lock().expect("fixture").height = height;
+        worker::send_once(&f.pool, &f.lane).await?;
+        assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 1);
+    }
+    let independent = submit_and_send(&f, "independent").await?;
+    assert_eq!(get(&f.app, &independent).await?["broadcast_calls"], 1);
+    let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branch = 1;
+        n.branched_at = 2;
+    }
+    for (height, calls) in [(6, 1), (6, 1), (7, 1), (8, 2), (8, 2)] {
+        f.node.lock().expect("fixture").height = height;
+        worker::send_once(&f.pool, &lane).await?;
+        let view = get(&app, &path).await?;
+        assert_eq!(view["broadcast_calls"], calls);
+        assert_eq!(view["attempt_hashes"], original["attempt_hashes"]);
+        assert_eq!(view["send_deadline_ms"], original["send_deadline_ms"]);
+        assert_eq!(
+            view["broadcast_call_limit"],
+            original["broadcast_call_limit"]
+        );
+    }
+    {
+        let n = f.node.lock().expect("fixture");
+        assert_eq!(
+            n.sends.iter().filter(|bytes| **bytes == n.sends[0]).count(),
+            2
+        );
+    }
+    f.close().await
 }

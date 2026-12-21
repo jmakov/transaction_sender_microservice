@@ -12,9 +12,15 @@ pub struct Funds {
     pub finalized_nonce: u64,
     pub balance: primitives::U256,
     pub checkpoint: serde_json::Value,
+    pub retry_head: RetryHead,
+}
+/// Durable branch tip used to space dispatch claims, including across provider lag.
+pub struct RetryHead {
+    pub height: u64,
+    pub hash: primitives::B256,
 }
 pub async fn lock_lane(tx: &mut Tx<'_>, l: &config::Lane) -> eyre::Result<sqlx::postgres::PgRow> {
-    Ok(sqlx::query("SELECT start_nonce::text,verified_owner_nonce::text,checkpoint,frozen FROM sender_lanes WHERE chain=$1 AND sender=$2 FOR UPDATE")
+    Ok(sqlx::query("SELECT start_nonce::text,verified_owner_nonce::text,checkpoint,frozen,retry_tip FROM sender_lanes WHERE chain=$1 AND sender=$2 FOR UPDATE")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_one(&mut **tx).await?)
 }
 
@@ -214,29 +220,31 @@ impl CommittedAttempt {
         self,
         pool: &sqlx::PgPool,
         l: &'lane config::Lane,
-        head: u64,
+        head: &RetryHead,
     ) -> eyre::Result<Option<DispatchPermit<'lane>>> {
         let mut tx = pool.begin().await?;
         let lane = lock_lane(&mut tx, l).await?;
         let checkpoint = lane.try_get::<serde_json::Value, _>("checkpoint")?;
         let finalized_nonce: u64 = serde_json::from_value(checkpoint["nonce"].clone())?;
-        if lane.try_get::<bool, _>("frozen")? {
+        if lane.try_get::<bool, _>("frozen")?
+            || lane.try_get::<Option<String>, _>("retry_tip")? != Some(head.hash.to_string())
+        {
             return Ok(None);
         }
         let started = std::time::Instant::now();
         // Previously stored signed rows may already sit above an unclaimed or missing nonce.
         // A first claim requires a claimed owner for every lower slot above the checkpoint.
         let row=sqlx::query("UPDATE intents AS owner SET calls=calls+1,stage='tracking',revision=revision+1,
-            reason=CASE WHEN calls=call_limit-1 THEN 'attempt_budget_exhausted' ELSE 'dispatch_outcome_unknown' END,last_send_head=$4::text::numeric
+            reason=CASE WHEN calls=call_limit-1 THEN 'attempt_budget_exhausted' ELSE 'dispatch_outcome_unknown' END,last_send_head=$4::text::numeric,retry_from_head=NULL
             WHERE id=$1 AND chain=$2 AND sender=$3 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
-            AND (last_send_head IS NULL OR last_send_head+$5::text::numeric <= $4::text::numeric)
+            AND (last_send_head IS NULL OR coalesce(retry_from_head,last_send_head)+$5::text::numeric <= $4::text::numeric)
             AND execution_fee <= $6::text::numeric AND native_hold-(body->>'value')::numeric-execution_fee >= $7::text::numeric
             AND nonce >= $8::text::numeric AND (calls>0 OR nonce-$8::text::numeric = (SELECT count(*) FROM intents p
                 WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
                   AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))
             RETURNING calls,signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
-            .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.to_string()).bind(l.retry_heads.to_string())
+            .bind(self.0).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.height.to_string()).bind(l.retry_heads.to_string())
             .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).bind(finalized_nonce.to_string()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         let bytes: Vec<u8> = row.try_get("signed_bytes")?;
