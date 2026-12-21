@@ -392,22 +392,7 @@ async fn validate(
     hash: primitives::B256,
     r: &rpc::Receipt,
 ) -> eyre::Result<bool> {
-    let invalid_log = r.logs.iter().any(|log| {
-        log.removed == Some(true)
-            || log.transaction_hash.is_some_and(|h| h != hash)
-            || log.block_hash.is_some_and(|h| h != r.block_hash)
-            || log.block_number.is_some_and(|n| n != r.block_number)
-            || log
-                .transaction_index
-                .is_some_and(|n| n != r.transaction_index)
-            || log.topics.len() > 4
-    });
-    if r.transaction_hash != hash
-        || r.from != i.sender
-        || r.to != i.to
-        || r.status.to::<u64>() > 1
-        || (r.status.is_zero() && !r.logs.is_empty())
-        || invalid_log
+    if r.transaction_hash != hash || r.from != i.sender || r.to != i.to || r.status.to::<u64>() > 1
     {
         store::dispute(
             pool,

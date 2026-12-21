@@ -1291,6 +1291,79 @@ async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     Ok(path)
 }
 
+fn event_log(index: Option<u64>) -> Value {
+    let mut log = json!({"address":primitives::Address::ZERO,"topics":[],"data":"0x"});
+    if let Some(index) = index {
+        log["logIndex"] = json!(format!("0x{index:x}"));
+    }
+    log
+}
+
+#[tokio::test]
+async fn duplicate_and_descending_log_indices_cannot_be_published() -> eyre::Result<()> {
+    for last in [0x10, 0x0f] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "logs").await?;
+        let sent = get(&f.app, &path).await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mine();
+            n.finalized = n.height;
+            let mut receipt = n.execute(
+                &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+            )?;
+            receipt["logs"] = json!([
+                event_log(Some(0x10)),
+                event_log(None),
+                event_log(Some(last))
+            ]);
+            n.returned_receipt = Some(receipt);
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["reason"], "receipt_mismatch");
+        assert!(view["receipt"].is_null());
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn log_enrichment_checks_indices_across_observations_and_restart() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "logs").await?;
+    let sent = get(&f.app, &path).await?;
+    let mut receipt = {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?
+    };
+    receipt["logs"] = json!([event_log(Some(0xf)), event_log(None)]);
+    f.node.lock().expect("fixture").returned_receipt = Some(receipt.clone());
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["canonicality"], "canonical");
+    receipt["logs"] = json!([event_log(None), event_log(Some(0xf))]);
+    f.node.lock().expect("fixture").returned_receipt = Some(receipt);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["reason"], "conflicting_receipt");
+    f.close().await?;
+
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_finalize(&f).await?;
+    let id: uuid::Uuid = serde_json::from_value(get(&f.app, &path).await?["id"].clone())?;
+    sqlx::query("UPDATE intents SET receipt=jsonb_set(receipt,'{logs}',$2) WHERE id=$1")
+        .bind(id)
+        .bind(json!([event_log(Some(2)), event_log(Some(2))]))
+        .execute(&f.pool)
+        .await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &path).await?["stage"], "disputed");
+    f.close().await
+}
+
 async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     let path = submit_and_send(f, "first-final").await?;
     {

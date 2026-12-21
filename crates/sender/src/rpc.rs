@@ -239,9 +239,32 @@ pub(crate) fn signed_envelope(mut bytes: &[u8]) -> eyre::Result<consensus::TxEnv
     Ok(tx)
 }
 impl Receipt {
+    /// Supplied log positions and identities must describe this one ordered inclusion.
+    pub fn logs_consistent(&self) -> bool {
+        (!self.status.is_zero() || self.logs.is_empty())
+            && self
+                .logs
+                .iter()
+                .filter_map(|log| log.log_index)
+                .is_sorted_by(|a, b| a < b)
+            && self.logs.iter().all(|log| {
+                log.removed != Some(true)
+                    && log
+                        .transaction_hash
+                        .is_none_or(|h| h == self.transaction_hash)
+                    && log.block_hash.is_none_or(|h| h == self.block_hash)
+                    && log.block_number.is_none_or(|n| n == self.block_number)
+                    && log
+                        .transaction_index
+                        .is_none_or(|n| n == self.transaction_index)
+                    && log.topics.len() <= 4
+            })
+    }
+
     /// Check the receipt against the actual envelope kept before dispatch, including on restart.
     pub fn matches_envelope(&self, tx: &consensus::TxEnvelope) -> bool {
         tx.tx_hash() == &self.transaction_hash
+            && self.logs_consistent()
             && self.tx_type.is_none_or(|t| t.to::<u64>() == 2)
             && self.contract_address.is_none()
             && self.gas_used.to::<u64>() <= tx.gas_limit()

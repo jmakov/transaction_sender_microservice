@@ -2,6 +2,7 @@
 use crate::{config, model, rpc};
 use alloy::{consensus::Transaction, primitives};
 use eyre::OptionExt;
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
 
@@ -381,10 +382,22 @@ pub async fn candidates(
             return Ok(Vec::new());
         }
     }
-    Ok(blocks
-        .into_values()
-        .map(serde_json::from_value)
-        .collect::<Result<_, _>>()?)
+    let mut receipts = Vec::with_capacity(blocks.len());
+    for value in blocks.into_values() {
+        let receipt: rpc::Receipt = serde_json::from_value(value)?;
+        if !receipt.logs_consistent() {
+            dispute(
+                pool,
+                id,
+                json!({"invalid_receipt":receipt}),
+                "conflicting_receipt",
+            )
+            .await?;
+            return Ok(Vec::new());
+        }
+        receipts.push(receipt);
+    }
+    Ok(receipts)
 }
 
 /// Persist receipt contents first. A material disagreement for the same inclusion remains disputed.
@@ -422,27 +435,28 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
     .fetch_all(&mut *tx)
     .await?;
     let mut merged = value.clone();
+    let current: Option<serde_json::Value> = row.try_get("receipt")?;
+    let same_block = current
+        .as_ref()
+        .filter(|p| p["blockHash"] == value["blockHash"]);
     if !prior
         .iter()
+        .chain(same_block)
         .all(|previous| merge_fields(&mut merged, previous))
+        || (merged["logs"] != value["logs"]
+            && !rpc::Receipt::deserialize(&merged)?.logs_consistent())
     {
         tx.rollback().await?;
         dispute(pool, id, evidence, "conflicting_receipt").await?;
         return Ok(false);
     }
     let fresh = record(&mut tx, id, &evidence).await?;
-    let current: Option<serde_json::Value> = row.try_get("receipt")?;
     // A withdrawn or previously superseded receipt needs new ancestry evidence to be reinstated.
     if prior.is_empty() && current.is_none() && stage != "final" {
         sqlx::query("UPDATE intents SET receipt=$2,stage='included',canonicality='unknown',finality='included',reason=NULL,revision=revision+1 WHERE id=$1")
             .bind(id).bind(value).execute(&mut *tx).await?;
-    } else if let Some(current) = current.filter(|p| p["blockHash"] == value["blockHash"]) {
-        if !merge_fields(&mut merged, &current) {
-            tx.rollback().await?;
-            dispute(pool, id, evidence, "conflicting_receipt").await?;
-            return Ok(false);
-        }
-        if fresh || current != merged {
+    } else if let Some(current) = same_block {
+        if fresh || *current != merged {
             sqlx::query("UPDATE intents SET receipt=$2,revision=revision+1 WHERE id=$1")
                 .bind(id)
                 .bind(merged)
@@ -542,7 +556,9 @@ pub async fn assess(
     if let Some(prior) = current
         .as_ref()
         .filter(|p| p["blockHash"] == value["blockHash"])
-        && !merge_fields(&mut value, prior)
+        && prior != &value
+        && (!merge_fields(&mut value, prior)
+            || !rpc::Receipt::deserialize(&value)?.logs_consistent())
     {
         tx.rollback().await?;
         dispute(
