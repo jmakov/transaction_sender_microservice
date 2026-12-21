@@ -14,6 +14,8 @@ Deployment must keep at most one sender process active per database, including d
 
 The local stack uses PostgreSQL 17. Run the dbmate migrations before startup. Historical finalized block hashes are retained by lane and compared across senders by chain and height. Migration quarantines chains with contradictory historical pins. A populated chain quarantine prevents rollback. Once populated, the finalized-block migration rejects rollback to preserve that evidence.
 
+Migration `20261221230354` records admission times for new requests. Earlier requests keep a null timestamp. Rollback refuses to remove recorded times. If reverting the binary, leave this additive migration installed.
+
 Use two local test EVM nodes supporting type-2 transactions, finalized headers, `eth_maxPriorityFeePerGas`, hash-pinned account queries (EIP-1898) and historical block retrieval. Fund the dedicated test accounts before starting. Configure the private keys in the named environment variables and set `ACCOUNT` below to the derived 0x-prefixed address. The same address can own an independent nonce lane on each chain. Additional entries in either `senders` array enable more accounts.
 
 ```sh
@@ -69,7 +71,9 @@ After a profile change, `waiting_for_fee_ceiling` means a signed attempt exceeds
 
 A matching RPC reply adds a `submission: rpc_acknowledged` entry to `history` with its one-based `broadcast_call` and `transaction_hash`, even if the retry budget is exhausted. This acknowledges receipt by the RPC node. Block inclusion requires a receipt. A missing acknowledgment leaves delivery unknown, including for sends made before this evidence was recorded.
 
-`revision` increases on persisted request changes and lane freeze transitions. Polling clients can compare it with the previous GET. `lane_revision` identifies the shared lane change. GET evaluates the send deadline at the start of its database query, so `reason` and `active_sends` use the same timestamp. The deadline can elapse between revisions.
+For work awaiting inclusion, `blocked_by_nonce` identifies the lowest earlier signed or tracking nonce on this lane without verified consumption. A queued request can see this before getting its own nonce. Read `blocker_reason`, `blocker_age_ms` since admission and `blocker_remaining_calls` together. Remaining calls drop to zero at the deadline. The age is null for older records. This is a potential ordering delay. The node may still hold the earlier transaction, and independent dispatch continues. Inclusion or finalized nonce consumption clears that predecessor.
+
+`revision` increases on persisted request changes and lane freeze transitions. `lane_revision` identifies the shared lane change. GET uses one database statement time for ages and deadlines. Read predecessor fields, `reason` and `active_sends` on each poll even when `revision` stays the same.
 
 While a lane is frozen, the observer continues checking other dispatched hashes against the stored finalized checkpoint. It can publish provisional canonical inclusion or retraction. New sends and new final receipts require an unfrozen lane.
 

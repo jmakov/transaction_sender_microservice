@@ -370,6 +370,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221213846_index_receipt_polling.sql"),
         include_str!("../../../db/migrations/20261221221658_bound_nonce_reconciliation.sql"),
         include_str!("../../../db/migrations/20261221221719_track_retry_branch.sql"),
+        include_str!("../../../db/migrations/20261221230354_track_admission_time.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -492,6 +493,8 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     assert_eq!(queued["nonce"], Value::Null);
     assert_eq!(queued["stage"], "accepted");
     assert_eq!(queued["broadcast_calls"], 0);
+    assert_eq!(queued["blocked_by_nonce"], "0");
+    assert_eq!(queued["blocker_remaining_calls"], 4);
     assert!(f.node.lock().expect("healthy fixture").sends.is_empty());
 
     sqlx::query("UPDATE intents SET cutoff_ms=0 WHERE idem_key='first'")
@@ -505,9 +508,111 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     let reclaimed = get(&f.app, &second).await?;
     assert_eq!(reclaimed["nonce"], "0");
     assert_eq!(reclaimed["broadcast_calls"], 1);
+    assert_eq!(reclaimed["blocked_by_nonce"], Value::Null);
     f.node.lock().expect("healthy fixture").mine();
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &second).await?["stage"], "included");
+    f.close().await
+}
+
+#[tokio::test]
+async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let low = submit_and_send(&f, "low").await?;
+    for _ in 1..4 {
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.pool.clear();
+            n.height += 2;
+        }
+        worker::send_once(&f.pool, &f.lane).await?;
+    }
+    let a = get(&f.app, &low).await?;
+    assert_eq!(a["reason"], "attempt_budget_exhausted");
+    assert_eq!(a["blocked_by_nonce"], Value::Null);
+    let first = f
+        .node
+        .lock()
+        .expect("fixture")
+        .pool
+        .pop_first()
+        .expect("first pending");
+    let later = submit_and_send(&f, "later").await?;
+    let initial = get(&f.app, &later).await?;
+    assert_eq!(initial["nonce"], "1");
+    assert_eq!(initial["blocked_by_nonce"], "0");
+    assert_eq!(initial["blocker_reason"], "attempt_budget_exhausted");
+    assert_eq!(initial["blocker_remaining_calls"], 0);
+    assert!(initial["blocker_age_ms"].is_u64());
+    assert_eq!(initial["active_sends"], true);
+    let spec = contract::document()?;
+    let lookup = &spec["paths"]["/transactions/{id}"]["get"]["responses"];
+    contract::check(
+        &spec,
+        &lookup["200"]["content"]["application/json"],
+        &initial,
+    )?;
+    for _ in 1..4 {
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mine();
+            n.mine();
+        }
+        worker::send_once(&f.pool, &f.lane).await?;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let blocked = get(&f.app, &later).await?;
+    assert_eq!(blocked["broadcast_calls"], 4);
+    assert_eq!(blocked["blocked_by_nonce"], "0");
+    assert_eq!(blocked["lane_frozen"], false);
+    {
+        let mut n = f.node.lock().expect("fixture");
+        assert!(n.mined.is_empty());
+        assert!(n.pool.contains_key(&(address(KEY_A)?, 1)));
+        n.pool.clear();
+        n.pool.insert(first.0, first.1);
+        n.mine();
+        n.hide_receipts = true;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let current = get(&f.app, &later).await?;
+    assert_eq!(
+        get(&f.app, &low).await?["reason"],
+        "finalized_nonce_consumed"
+    );
+    for key in [
+        "blocked_by_nonce",
+        "blocker_reason",
+        "blocker_age_ms",
+        "blocker_remaining_calls",
+    ] {
+        assert_eq!(current[key], Value::Null);
+    }
+    f.close().await
+}
+
+#[tokio::test]
+async fn predecessor_deadline_and_legacy_age_are_visible_before_the_next_pass() -> eyre::Result<()>
+{
+    let f = LaneFixture::new(4).await?;
+    submit_and_send(&f, "low").await?;
+    let later = submit_and_send(&f, "later").await?;
+    let view = get(&f.app, &later).await?;
+    assert_eq!(view["blocked_by_nonce"], "0");
+    assert_eq!(view["blocker_remaining_calls"], 3);
+    sqlx::query("UPDATE intents SET cutoff_ms=0,admitted_at=NULL WHERE idem_key='low'")
+        .execute(&f.pool)
+        .await?;
+    let expired = get(&f.app, &later).await?;
+    assert_eq!(expired["blocker_age_ms"], Value::Null);
+    assert_eq!(expired["blocker_reason"], "send_deadline_elapsed");
+    assert_eq!(expired["blocker_remaining_calls"], 0);
+    assert_eq!(expired["blocked_by_nonce"], "0");
+    assert_eq!(expired["revision"], view["revision"]);
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &later).await?["blocked_by_nonce"], Value::Null);
     f.close().await
 }
 
@@ -810,6 +915,10 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let other = post(&app, "other", intent("slow", b)).await?;
     let fast1 = post(&app, "fast1", intent("fast", a)).await?;
     let fast2 = post(&app, "fast2", intent("fast", a)).await?;
+    assert_eq!(get(&app, &second).await?["blocked_by_nonce"], "0");
+    for path in [&other, &fast1, &fast2] {
+        assert_eq!(get(&app, path).await?["blocked_by_nonce"], Value::Null);
+    }
     tokio::try_join!(
         worker::send_once(&pool, &lanes[0]),
         worker::send_once(&pool, &lanes[1]),

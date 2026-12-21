@@ -24,6 +24,8 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 Each chain/sender admits up to 4,096 requests awaiting inclusion. Included receipts count only toward the separate outstanding-request limit (131,072 by default). A stalled finality source can consume that larger allowance. Nonce ownership, fee ceilings and native-balance reservations still govern dispatch.
 
+GET reports `blocked_by_nonce` when an earlier nonce on the same lane still awaits inclusion. Its reason, age and remaining calls help explain a delay while independent dispatch continues. A missing receipt alone cannot establish eviction.
+
 The receipt worker pages pending hashes and assesses completed lookups against shared pinned heads. A slow RPC lookup for one hash leaves the other polling slots available. The send worker repeats a receipt lookup once the configured retry interval in blocks has elapsed. A shorter fork proven by conflicting block hashes starts a fresh interval for displaced attempts. A lagging report on the same branch preserves the retry baseline.
 
 Startup requires a configured worker lane for each chain and sender with outstanding work or published finals. Before serving stored receipts, the sender rechecks the transaction hash, sender, recipient, execution status, signed envelope and event log ordering. Restoring a final receipt also requires a finalized assessment tied to a pinned block and a consumed, claimed nonce. A lane freeze advances the GET revision of every request on that lane.

@@ -116,11 +116,41 @@ paths:
                     revision: 6
                     lane_revision: 0
                     nonce: '0'
+                    blocked_by_nonce: null
+                    blocker_reason: null
+                    blocker_age_ms: null
+                    blocker_remaining_calls: null
                     attempt_hashes: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']
                     broadcast_calls: 4
                     broadcast_call_limit: 4
                     send_deadline_ms: 1800000090000
                     active_sends: false
+                    lane_frozen: false
+                    canonicality: unknown
+                    finality: unconfirmed
+                    receipt: null
+                    history: []
+                waitingOnPredecessor:
+                  summary: Nonce 1 may still be sent while nonce 0 has exhausted its budget
+                  value:
+                    id: 00000000-0000-4000-8000-000000000043
+                    network: slow
+                    chain_id: '31337'
+                    sender: '0x1111111111111111111111111111111111111111'
+                    stage: tracking
+                    reason: dispatch_outcome_unknown
+                    revision: 3
+                    lane_revision: 0
+                    nonce: '1'
+                    blocked_by_nonce: '0'
+                    blocker_reason: attempt_budget_exhausted
+                    blocker_age_ms: 75000
+                    blocker_remaining_calls: 0
+                    attempt_hashes: ['0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc']
+                    broadcast_calls: 1
+                    broadcast_call_limit: 4
+                    send_deadline_ms: 1800000165000
+                    active_sends: true
                     lane_frozen: false
                     canonicality: unknown
                     finality: unconfirmed
@@ -138,6 +168,10 @@ paths:
                     revision: 8
                     lane_revision: 0
                     nonce: '0'
+                    blocked_by_nonce: null
+                    blocker_reason: null
+                    blocker_age_ms: null
+                    blocker_remaining_calls: null
                     attempt_hashes: ['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']
                     broadcast_calls: 4
                     broadcast_call_limit: 4
@@ -241,7 +275,7 @@ components:
     TransactionStatus:
       type: object
       additionalProperties: false
-      required: [id, network, chain_id, sender, stage, reason, revision, lane_revision, nonce, attempt_hashes, broadcast_calls, broadcast_call_limit, send_deadline_ms, active_sends, lane_frozen, canonicality, finality, receipt, history]
+      required: [id, network, chain_id, sender, stage, reason, revision, lane_revision, nonce, blocked_by_nonce, blocker_reason, blocker_age_ms, blocker_remaining_calls, attempt_hashes, broadcast_calls, broadcast_call_limit, send_deadline_ms, active_sends, lane_frozen, canonicality, finality, receipt, history]
       properties:
         id: {type: string, format: uuid}
         network: {type: string}
@@ -257,9 +291,16 @@ components:
         reason:
           type: [string, 'null']
           description: Machine-readable detail when available. Examples include waiting_for_fee_ceiling, waiting_for_native_funds, attempt_budget_exhausted, send_deadline_elapsed and finalized_nonce_consumed.
-        revision: {type: integer, format: int64, minimum: 1, description: Includes request and lane changes. A deadline can expire between revisions.}
+        revision: {type: integer, format: int64, minimum: 1, description: Includes request and lane changes. Deadlines and predecessor details can change between revisions.}
         lane_revision: {type: integer, format: int64, minimum: 0}
         nonce: {type: [string, 'null'], pattern: '^[0-9]+$', description: Decimal account nonce when assigned.}
+        blocked_by_nonce:
+          type: [string, 'null']
+          pattern: '^[0-9]+$'
+          description: Lowest unresolved earlier nonce on this lane. Advisory for work awaiting inclusion. It does not prove eviction or prevent dispatch.
+        blocker_reason: {type: [string, 'null'], description: Current reason for the earlier request when known.}
+        blocker_age_ms: {type: [integer, 'null'], format: int64, minimum: 0, description: Time since admission of the earlier request. Unknown for requests admitted before timestamps were recorded.}
+        blocker_remaining_calls: {type: [integer, 'null'], minimum: 0, description: Remaining call budget of the earlier request. Zero after its deadline.}
         attempt_hashes:
           type: array
           items: {$ref: '#/components/schemas/Hash'}

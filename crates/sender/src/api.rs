@@ -182,6 +182,7 @@ async fn status(
     let status = sqlx::query_scalar(
         "WITH request AS (
             SELECT i.*, l.frozen, l.lane_revision,
+                   coalesce((l.checkpoint->>'nonce')::numeric,0) AS first_unconsumed,
                    nonce IS NOT NULL AND nonce < (l.checkpoint->>'nonce')::numeric AS nonce_consumed,
                    calls = call_limit AS budget_exhausted,
                    cutoff_ms <= extract(epoch FROM statement_timestamp()) * 1000 AS deadline_elapsed
@@ -196,6 +197,7 @@ async fn status(
                         WHEN deadline_elapsed THEN 'send_deadline_elapsed'
                         ELSE reason END AS reason,
                    revision + lane_revision AS revision, lane_revision, nonce::text AS nonce,
+                   blocked_by_nonce, blocker_reason, blocker_age_ms, blocker_remaining_calls,
                    json_array(hash ABSENT ON NULL) AS attempt_hashes,
                    calls AS broadcast_calls, call_limit AS broadcast_call_limit, cutoff_ms AS send_deadline_ms,
                    stage IN ('accepted', 'signed', 'tracking')
@@ -204,6 +206,24 @@ async fn status(
                    ARRAY(SELECT evidence - 'source' FROM observations
                          WHERE request_id = request.id ORDER BY seq) AS history
             FROM request
+            LEFT JOIN LATERAL (
+                SELECT p.nonce::text AS blocked_by_nonce,
+                       CASE WHEN p.calls = p.call_limit THEN 'attempt_budget_exhausted'
+                            WHEN p.cutoff_ms <= extract(epoch FROM statement_timestamp()) * 1000 THEN 'send_deadline_elapsed'
+                            WHEN p.stage = 'signed' THEN coalesce(p.reason,'awaiting_first_claim')
+                            ELSE p.reason END AS blocker_reason,
+                       CASE WHEN p.admitted_at IS NOT NULL THEN
+                           greatest(0, floor(extract(epoch FROM statement_timestamp()-p.admitted_at)*1000))::bigint
+                       END AS blocker_age_ms,
+                       CASE WHEN p.cutoff_ms <= extract(epoch FROM statement_timestamp()) * 1000 THEN 0
+                            ELSE p.call_limit-p.calls END AS blocker_remaining_calls
+                FROM intents p
+                WHERE request.stage IN ('accepted','signed','tracking')
+                  AND (p.chain,p.sender) = (request.chain,request.sender)
+                  AND p.owned AND p.stage IN ('signed','tracking')
+                  AND p.nonce >= request.first_unconsumed AND (request.nonce IS NULL OR p.nonce < request.nonce)
+                ORDER BY p.nonce LIMIT 1
+            ) blocker ON true
         ) AS status",
     )
     .bind(id)
