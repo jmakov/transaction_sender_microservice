@@ -4,7 +4,7 @@ Rust HTTP service for a trusted solver. It accepts a transfer or contract call, 
 
 ## Usage
 
-Run `cargo run -- --help` for startup options. Use `--listen` to select the local HTTP address. Network profiles, RPC endpoints, signer keys and the database URL come from the environment.
+Run one sender instance per database. Use `cargo run -- --help` for startup options and `--listen` to select the local HTTP address. Network profiles, RPC endpoints, signer keys and the database URL come from the environment.
 
 Run `cargo nextest run` from this directory for the self-contained tests. These cover request validation, fee calculations, transaction signing and receipt log validation.
 
