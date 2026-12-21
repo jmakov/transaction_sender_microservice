@@ -2,7 +2,7 @@
 use clap::Parser;
 use eyre::WrapErr;
 use std::{env, net};
-use transaction_sender::{api, config, worker};
+use transaction_sender::config;
 
 /// Serve the transaction sender HTTP API for a trusted local solver.
 #[derive(clap::Parser)]
@@ -51,16 +51,9 @@ async fn main() -> eyre::Result<()> {
         .connect(&database_url)
         .await
         .map_err(|_| eyre::eyre!("cannot open sender database"))?;
-    let app = api::router(pool.clone(), lanes.clone()).await?;
+    let restored = lanes.restore(pool).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let mut workers = tokio::task::JoinSet::new();
-    for l in lanes {
-        workers.spawn(worker::run(pool.clone(), l));
-    }
+    let running = restored.start();
     tracing::info!(%addr,event="sender.listening");
-    tokio::select! {
-        result=axum::serve(listener,app).into_future()=>result.wrap_err("HTTP listener stopped"),
-        _=workers.join_next()=>Err(eyre::eyre!("lane worker stopped")),
-        result=tokio::signal::ctrl_c()=>result.wrap_err("signal handler failed"),
-    }
+    running.serve(listener).await
 }

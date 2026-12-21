@@ -43,10 +43,8 @@ const RECEIPT_PAGE_SIZE: u16 = 64;
 const CONCURRENT_RECEIPTS: usize = 16;
 
 /// Publish provisional receipts before querying finality. A null result alone never retracts inclusion.
-pub(super) async fn observe_receipts_once(
-    pool: &sqlx::PgPool,
-    l: &config::Lane,
-) -> eyre::Result<()> {
+pub(super) async fn observe_receipts_once(restored: &config::RestoredLane) -> eyre::Result<()> {
+    let (pool, l) = restored.parts();
     let cursor = (
         pool.clone(),
         l.chain.to_string(),

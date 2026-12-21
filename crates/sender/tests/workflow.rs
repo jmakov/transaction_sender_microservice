@@ -11,7 +11,7 @@ use eyre::{OptionExt, WrapErr};
 use serde_json::{Value, json};
 use std::{collections, sync};
 use tower::ServiceExt;
-use transaction_sender::{api, config, worker};
+use transaction_sender::config;
 
 const KEY_A: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 const KEY_B: &str = "0000000000000000000000000000000000000000000000000000000000000002";
@@ -386,13 +386,14 @@ struct LaneFixture {
     rpc_url: String,
     pool: sqlx::PgPool,
     schema: String,
-    lane: config::Lane,
+    max_calls: i32,
+    lane: config::RestoredLane,
     app: axum::Router,
     node: Shared,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 impl LaneFixture {
-    fn configured_lane(rpc: &str, max_calls: i32) -> eyre::Result<config::Lane> {
+    fn configured_lane(rpc: &str, max_calls: i32) -> eyre::Result<config::ConfiguredLanes> {
         Self::lane_with_fees(rpc, max_calls, "3000000000000000", "0")
     }
 
@@ -401,7 +402,7 @@ impl LaneFixture {
         max_calls: i32,
         ceiling: &str,
         surcharge: &str,
-    ) -> eyre::Result<config::Lane> {
+    ) -> eyre::Result<config::ConfiguredLanes> {
         let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
             "retry_heads":2,"max_broadcast_calls":max_calls,"surcharge_estimate_wei":surcharge,
             "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":ceiling}]}]);
@@ -409,9 +410,21 @@ impl LaneFixture {
             "RPC" => Some(rpc.to_owned()),
             "KEY" => Some(KEY_A.to_owned()),
             _ => None,
-        })?
-        .pop()
-        .ok_or_eyre("fixture requires one lane")
+        })
+    }
+
+    async fn restore(
+        pool: &sqlx::PgPool,
+        profiles: config::ConfiguredLanes,
+    ) -> eyre::Result<(axum::Router, config::RestoredLane)> {
+        let (app, mut lanes) = profiles.restore(pool.clone()).await?.into_parts();
+        assert_eq!(lanes.len(), 1);
+        Ok((app, lanes.pop().ok_or_eyre("fixture requires one lane")?))
+    }
+
+    async fn reopen(&self) -> eyre::Result<axum::Router> {
+        let profiles = Self::configured_lane(&self.rpc_url, self.max_calls)?;
+        Ok(Self::restore(&self.pool, profiles).await?.0)
     }
 
     async fn new(max_calls: i32) -> eyre::Result<Self> {
@@ -425,10 +438,11 @@ impl LaneFixture {
         let pool = open(&url, &schema).await?;
         migrate(&pool).await?;
         let (node, rpc, server) = serve(31337).await?;
-        let lane = Self::configured_lane(&rpc, max_calls)?;
-        let app = api::router(pool.clone(), vec![lane.clone()]).await?;
+        let profiles = Self::configured_lane(&rpc, max_calls)?;
+        let (app, lane) = Self::restore(&pool, profiles).await?;
         Ok(Self {
             rpc_url: rpc,
+            max_calls,
             pool,
             schema,
             lane,
@@ -489,7 +503,7 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let first = defer_first_claim(&f).await?;
     let second = post(&f.app, "second", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let queued = get(&f.app, &second).await?;
     assert_eq!(queued["nonce"], Value::Null);
     assert_eq!(queued["stage"], "accepted");
@@ -501,7 +515,7 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     sqlx::query("UPDATE intents SET cutoff_ms=0 WHERE idem_key='first'")
         .execute(&f.pool)
         .await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     assert_eq!(
         get(&f.app, &first).await?["stage"],
         "expired_before_broadcast"
@@ -511,7 +525,7 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     assert_eq!(reclaimed["broadcast_calls"], 1);
     assert_eq!(reclaimed["blocked_by_nonce"], Value::Null);
     f.node.lock().expect("healthy fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &second).await?["stage"], "included");
     f.close().await
 }
@@ -526,7 +540,7 @@ async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> 
             n.pool.clear();
             n.height += 2;
         }
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
     }
     let a = get(&f.app, &low).await?;
     assert_eq!(a["reason"], "attempt_budget_exhausted");
@@ -559,9 +573,9 @@ async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> 
             n.mine();
             n.mine();
         }
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let blocked = get(&f.app, &later).await?;
     assert_eq!(blocked["broadcast_calls"], 4);
     assert_eq!(blocked["blocked_by_nonce"], "0");
@@ -576,7 +590,7 @@ async fn get_exposes_the_exhausted_predecessor_until_its_nonce_is_consumed() -> 
         n.hide_receipts = true;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let current = get(&f.app, &later).await?;
     assert_eq!(
         get(&f.app, &low).await?["reason"],
@@ -612,7 +626,7 @@ async fn predecessor_deadline_and_legacy_age_are_visible_before_the_next_pass() 
     assert_eq!(expired["blocked_by_nonce"], "0");
     assert_eq!(expired["revision"], view["revision"]);
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &later).await?["blocked_by_nonce"], Value::Null);
     f.close().await
 }
@@ -625,11 +639,11 @@ async fn restart_funds_the_new_surcharge_before_claiming_the_same_signature() ->
     sqlx::query("DROP TRIGGER defer_claim ON intents")
         .execute(&f.pool)
         .await?;
-    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
-    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    let profiles = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
     let later = post(&app, "later", intent("slow", address(KEY_A)?)).await?;
     for _ in 0..2 {
-        worker::send_once(&f.pool, &lane).await?;
+        lane.send_once().await?;
     }
     let view = get(&app, &first).await?;
     assert_eq!(view["broadcast_calls"], 1);
@@ -649,7 +663,7 @@ async fn restart_funds_the_new_surcharge_before_claiming_the_same_signature() ->
     assert_eq!(get(&app, &later).await?["nonce"], "1");
     // Restoring the cheaper profile cannot release an outstanding hold.
     f.node.lock().expect("fixture").height += 2;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let held: String = sqlx::query_scalar("SELECT sum(native_hold)::text FROM intents")
         .fetch_one(&f.pool)
         .await?;
@@ -669,14 +683,14 @@ async fn restart_waits_for_authorized_funding_without_spending_a_claim() -> eyre
         ("302399", "waiting_for_fee_ceiling"),
         ("302400", "waiting_for_native_funds"),
     ] {
-        let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, ceiling, "1")?;
-        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
-        worker::send_once(&f.pool, &lane).await?;
+        let profiles = LaneFixture::lane_with_fees(&f.rpc_url, 4, ceiling, "1")?;
+        let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
+        lane.send_once().await?;
         let view = get(&app, &first).await?;
         assert_eq!(view["reason"], reason);
         assert_eq!(view["stage"], "signed");
         assert_eq!(view["broadcast_calls"], 0);
-        worker::send_once(&f.pool, &lane).await?;
+        lane.send_once().await?;
         assert_eq!(get(&app, &first).await?["revision"], view["revision"]);
     }
     assert!(f.node.lock().expect("fixture").sends.is_empty());
@@ -686,8 +700,9 @@ async fn restart_waits_for_authorized_funding_without_spending_a_claim() -> eyre
         n.height += 1;
         n.finalized = n.height;
     }
-    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
-    worker::send_once(&f.pool, &lane).await?;
+    let profiles = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    let (_, lane) = LaneFixture::restore(&f.pool, profiles).await?;
+    lane.send_once().await?;
     assert_eq!(get(&f.app, &first).await?["broadcast_calls"], 1);
     f.close().await
 }
@@ -697,12 +712,10 @@ async fn concurrent_recovery_reserves_once_and_expiry_keeps_a_possible_send() ->
     let f = LaneFixture::new(4).await?;
     f.node.lock().expect("fixture").balance_wei = 302_403;
     let path = submit_and_send(&f, "first").await?;
-    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    let profiles = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    let (_, lane) = LaneFixture::restore(&f.pool, profiles).await?;
     f.node.lock().expect("fixture").height += 2;
-    tokio::try_join!(
-        worker::send_once(&f.pool, &lane),
-        worker::send_once(&f.pool, &lane),
-    )?;
+    tokio::try_join!(lane.send_once(), lane.send_once(),)?;
     assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 2);
     {
         let n = f.node.lock().expect("fixture");
@@ -712,7 +725,7 @@ async fn concurrent_recovery_reserves_once_and_expiry_keeps_a_possible_send() ->
     sqlx::query("UPDATE intents SET cutoff_ms=0")
         .execute(&f.pool)
         .await?;
-    worker::send_once(&f.pool, &lane).await?;
+    lane.send_once().await?;
     let held: (bool, String) = sqlx::query_as("SELECT owned,native_hold::text FROM intents")
         .fetch_one(&f.pool)
         .await?;
@@ -726,10 +739,10 @@ async fn higher_surcharge_covers_exhausted_claims_before_new_allocations() -> ey
     let f = LaneFixture::new(1).await?;
     f.node.lock().expect("fixture").balance_wei = 604_805;
     let first = submit_and_send(&f, "first").await?;
-    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 1, "302400", "1")?;
-    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    let profiles = LaneFixture::lane_with_fees(&f.rpc_url, 1, "302400", "1")?;
+    let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
     let later = post(&app, "later", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &lane).await?;
+    lane.send_once().await?;
     assert_eq!(get(&app, &first).await?["broadcast_calls"], 1);
     assert_eq!(
         get(&app, &later).await?["reason"],
@@ -744,21 +757,21 @@ async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre:
     let f = LaneFixture::new(4).await?;
     let intent = intent("slow", address(KEY_A)?);
     let finalized = post(&f.app, "finalized", intent.clone()).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut node = f.node.lock().expect("healthy fixture");
         node.mine();
         node.finalized = node.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &finalized).await?["stage"], "final");
 
     let pending = post(&f.app, "exhausted", intent).await?;
     for _ in 0..4 {
         f.node.lock().expect("healthy fixture").height += 2;
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let exhausted = get(&f.app, &pending).await?;
     assert_eq!(exhausted["stage"], "tracking");
     assert_eq!(exhausted["receipt"], Value::Null);
@@ -781,7 +794,7 @@ async fn finalized_history_is_checked_while_exhausted_receipt_is_null() -> eyre:
         node.branched_at = node.finalized;
         node.branch += 1;
     }
-    let supervisor = tokio::spawn(worker::run(f.pool.clone(), f.lane.clone()));
+    let supervisor = tokio::spawn(f.lane.clone().run());
     let notified = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv()).await;
     supervisor.abort();
     assert!(supervisor.await.is_err_and(|e| e.is_cancelled()));
@@ -837,8 +850,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
             _ => None,
         })
     };
-    let lanes = load()?;
-    let app = api::router(pool.clone(), lanes.clone()).await?;
+    let (app, lanes) = load()?.restore(pool.clone()).await?.into_parts();
 
     let (code, missing) = request(
         &app,
@@ -877,7 +889,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     )?;
     contract::check(&spec, status_media, &get(&app, &lost).await?)?;
     slow.lock().expect("healthy fixture").chain = 31338;
-    assert!(worker::send_once(&pool, &lanes[0]).await.is_err());
+    assert!(lanes[0].send_once().await.is_err());
     assert!(slow.lock().expect("healthy fixture").sends.is_empty());
     slow.lock().expect("healthy fixture").chain = 31337;
     let mut edited = intent("slow", a);
@@ -890,7 +902,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         &submit["responses"]["409"]["content"]["application/json"],
         &conflict,
     )?;
-    worker::send_once(&pool, &lanes[0]).await?;
+    lanes[0].send_once().await?;
     assert_eq!(
         get(&app, &lost).await?["reason"],
         "dispatch_outcome_unknown"
@@ -901,11 +913,10 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
 
     // Reconstruct API, workers and connections with only durable state after both replies were lost.
     let pool = open(&url, &schema).await?;
-    let lanes = load()?;
-    let app = api::router(pool.clone(), lanes.clone()).await?;
+    let (app, lanes) = load()?.restore(pool.clone()).await?.into_parts();
     assert_eq!(post(&app, "fill", intent("slow", a)).await?, lost);
     slow.lock().expect("healthy fixture").height += 2;
-    worker::send_once(&pool, &lanes[0]).await?;
+    lanes[0].send_once().await?;
     {
         let n = slow.lock().expect("healthy fixture");
         assert_eq!(n.sends.len(), 2);
@@ -921,9 +932,9 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         assert_eq!(get(&app, path).await?["blocked_by_nonce"], Value::Null);
     }
     tokio::try_join!(
-        worker::send_once(&pool, &lanes[0]),
-        worker::send_once(&pool, &lanes[1]),
-        worker::send_once(&pool, &lanes[2])
+        lanes[0].send_once(),
+        lanes[1].send_once(),
+        lanes[2].send_once()
     )?;
     for n in [&slow, &fast] {
         n.lock().expect("healthy fixture").mine();
@@ -931,7 +942,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     assert_eq!(slow.lock().expect("healthy fixture").mined.len(), 3);
     assert_eq!(fast.lock().expect("healthy fixture").mined.len(), 2);
     for l in &lanes {
-        worker::observe_once(&pool, l).await?;
+        l.observe_once().await?;
     }
     for path in [&lost, &second, &other, &fast1, &fast2] {
         let included = get(&app, path).await?;
@@ -944,7 +955,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
 
     // An RPC null cannot undo the receipt. A different canonical block at its height can.
     slow.lock().expect("healthy fixture").hide_receipts = true;
-    worker::observe_once(&pool, &lanes[0]).await?;
+    lanes[0].observe_once().await?;
     assert_eq!(get(&app, &lost).await?["stage"], "included");
     {
         let mut n = slow.lock().expect("healthy fixture");
@@ -952,7 +963,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         n.branched_at = n.height;
         n.mined.clear();
     }
-    worker::observe_once(&pool, &lanes[0]).await?;
+    lanes[0].observe_once().await?;
     let orphan = get(&app, &lost).await?;
     assert_eq!(orphan["canonicality"], "orphaned");
     assert_eq!(orphan["receipt"], Value::Null);
@@ -962,7 +973,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         n.hide_receipts = false;
         n.revert = true;
     }
-    worker::send_once(&pool, &lanes[0]).await?;
+    lanes[0].send_once().await?;
     {
         let mut n = slow.lock().expect("healthy fixture");
         n.mine();
@@ -972,8 +983,8 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         let mut n = fast.lock().expect("healthy fixture");
         n.finalized = n.height;
     }
-    worker::observe_once(&pool, &lanes[0]).await?;
-    worker::observe_once(&pool, &lanes[2]).await?;
+    lanes[0].observe_once().await?;
+    lanes[2].observe_once().await?;
     let final_result = get(&app, &lost).await?;
     contract::check(&spec, status_media, &final_result)?;
     assert_eq!(final_result["finality"], "finalized");
@@ -999,7 +1010,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let mut expired = intent("fast", b);
     expired["send_deadline_ms"] = json!(0);
     let expired = post(&app, "expired", expired).await?;
-    worker::send_once(&pool, &lanes[3]).await?;
+    lanes[3].send_once().await?;
     assert_eq!(
         get(&app, &expired).await?["stage"],
         "expired_before_broadcast"
@@ -1007,11 +1018,11 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     let mut capped = intent("fast", b);
     capped["execution_fee_ceiling_wei"] = json!("1");
     let capped = post(&app, "capped", capped).await?;
-    worker::send_once(&pool, &lanes[3]).await?;
+    lanes[3].send_once().await?;
     assert_eq!(get(&app, &capped).await?["stage"], "refused");
     let stuck = post(&app, "never", intent("fast", b)).await?;
     for _ in 0..6 {
-        worker::send_once(&pool, &lanes[3]).await?;
+        lanes[3].send_once().await?;
         fast.lock().expect("healthy fixture").height += 12;
     }
     let status = get(&app, &stuck).await?;
@@ -1025,7 +1036,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&pool, &lanes[3]).await?;
+    lanes[3].observe_once().await?;
     assert_eq!(get(&app, &stuck).await?["stage"], "final");
 
     // At this finalized checkpoint a single wei prevents two concurrent native holds.
@@ -1039,7 +1050,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
     }
     let first = post(&app, "hold_a", intent("fast", b)).await?;
     let second = post(&app, "hold_b", intent("fast", b)).await?;
-    worker::send_once(&pool, &lanes[3]).await?;
+    lanes[3].send_once().await?;
     let (a_hold, b_hold) = tokio::try_join!(get(&app, &first), get(&app, &second))?;
     let waiting = if a_hold["stage"] == "accepted" {
         assert_eq!(b_hold["stage"], "tracking");
@@ -1053,16 +1064,16 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         "waiting_for_native_funds"
     );
     fast.lock().expect("healthy fixture").mine();
-    worker::observe_once(&pool, &lanes[3]).await?;
-    worker::send_once(&pool, &lanes[3]).await?;
+    lanes[3].observe_once().await?;
+    lanes[3].send_once().await?;
     assert_eq!(get(&app, &waiting).await?["broadcast_calls"], 0);
     {
         let mut n = fast.lock().expect("healthy fixture");
         n.finalized = n.height;
         n.balance_wei -= 147_001;
     }
-    worker::observe_once(&pool, &lanes[3]).await?;
-    worker::send_once(&pool, &lanes[3]).await?;
+    lanes[3].observe_once().await?;
+    lanes[3].send_once().await?;
     assert_eq!(get(&app, &waiting).await?["broadcast_calls"], 1);
 
     {
@@ -1070,7 +1081,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         n.branched_at = n.finalized;
         n.branch = 2;
     }
-    worker::observe_once(&pool, &lanes[0]).await?;
+    lanes[0].observe_once().await?;
     let disputed = get(&app, &lost).await?;
     assert_eq!(disputed["stage"], "disputed");
     assert_eq!(disputed["lane_frozen"], true);
@@ -1283,16 +1294,16 @@ async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
 async fn same_final_hash_requires_the_same_nonce() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &id).await?["stage"], "final");
     f.node.lock().expect("fixture").pinned_nonce_offset = 1;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let s = get(&f.app, &id).await?;
     let nonce: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
         .fetch_one(&f.pool)
@@ -1307,15 +1318,15 @@ async fn same_final_hash_requires_the_same_nonce() -> eyre::Result<()> {
 async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let before = get(&f.app, &id).await?;
     assert_eq!(before["stage"], "included");
     let mut r = before["receipt"].clone();
     r["providerDiagnostic"] = json!("different node label");
     f.node.lock().expect("fixture").returned_receipt = Some(r);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let s = get(&f.app, &id).await?;
     assert_eq!(s["stage"], "included");
     assert_eq!(s["lane_frozen"], false);
@@ -1333,7 +1344,7 @@ async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Re
         .returned_receipt
         .as_mut()
         .expect("fixture receipt")["status"] = json!("0x0");
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let conflict = get(&f.app, &id).await?;
     assert_eq!(conflict["reason"], "conflicting_receipt");
     assert_eq!(conflict["lane_frozen"], true);
@@ -1345,7 +1356,7 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
     let f = LaneFixture::new(1).await?;
     let path = submit_and_send(&f, "orphan").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let original = get(&f.app, &path).await?;
     assert_eq!(original["stage"], "included");
     let (_, sender, nonce, hash) = {
@@ -1356,7 +1367,7 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
         n.finalized = 3;
         n.mined.pop().expect("original inclusion")
     };
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let mut reads = Vec::new();
     for height in [8, 20, 60] {
         {
@@ -1364,10 +1375,10 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
             n.height = height;
             n.finalized = height;
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         // After the audit catches up, old receipts must not force another walk.
         f.node.lock().expect("fixture").ancestor_reads = 0;
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         reads.push(f.node.lock().expect("fixture").ancestor_reads);
     }
     assert_eq!(reads, [0, 0, 0]);
@@ -1379,9 +1390,9 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
         n.missing_parent = Some(3);
         n.returned_receipt = Some(original["receipt"].clone());
     }
-    let lane = LaneFixture::configured_lane(&f.rpc_url, 1)?;
-    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
-    worker::observe_once(&f.pool, &lane).await?;
+    let profiles = LaneFixture::configured_lane(&f.rpc_url, 1)?;
+    let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
+    lane.observe_once().await?;
     assert_eq!(f.node.lock().expect("fixture").ancestor_reads, 0);
     assert_eq!(get(&app, &path).await?["canonicality"], "orphaned");
     {
@@ -1391,7 +1402,7 @@ async fn finalized_exclusion_stops_old_walks_without_losing_reinclusion() -> eyr
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &lane).await?;
+    lane.observe_once().await?;
     let final_view = get(&app, &path).await?;
     assert_eq!(final_view["stage"], "final");
     assert_eq!(final_view["receipt"]["blockNumber"], "0x3d");
@@ -1410,7 +1421,7 @@ async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "temporary").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let original = get(&f.app, &path).await?;
     let mined = {
         let mut n = f.node.lock().expect("fixture");
@@ -1419,7 +1430,7 @@ async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result
         n.height = 3;
         n.mined.pop().expect("original inclusion")
     };
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["canonicality"], "orphaned");
     {
         let mut n = f.node.lock().expect("fixture");
@@ -1428,7 +1439,7 @@ async fn orphan_can_return_until_a_finalized_block_excludes_it() -> eyre::Result
         n.mined.push(mined);
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &path).await?;
     assert_eq!(view["stage"], "final");
     assert_eq!(view["receipt"], original["receipt"]);
@@ -1441,7 +1452,7 @@ async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evid
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "cached").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let mut stale = get(&f.app, &path).await?["receipt"].clone();
     {
         let mut n = f.node.lock().expect("fixture");
@@ -1450,11 +1461,11 @@ async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evid
         n.branch = 1;
         n.height = 4;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let provisional = get(&f.app, &path).await?;
     assert_eq!(provisional["canonicality"], "orphaned");
     f.node.lock().expect("fixture").finalized = 4;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let excluded = get(&f.app, &path).await?;
     assert_ne!(excluded["revision"], provisional["revision"]);
     assert_eq!(
@@ -1470,11 +1481,11 @@ async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evid
         n.returned_receipt = Some(stale.clone());
         n.missing_parent = Some(3);
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 2);
     stale["status"] = json!("0x0");
     f.node.lock().expect("fixture").returned_receipt = Some(stale);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["reason"], "conflicting_receipt");
     f.close().await
 }
@@ -1483,9 +1494,9 @@ async fn finalized_exclusion_survives_pruning_during_retry_and_checks_stale_evid
 async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let before = get(&f.app, &id).await?;
     assert_eq!(before["stage"], "included");
     {
@@ -1498,7 +1509,7 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
         n.branch += 1;
         n.height += 2;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     f.node
         .lock()
         .expect("fixture")
@@ -1506,7 +1517,7 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
         .as_mut()
         .expect("fixture receipt")["providerDiagnostic"] = json!("stale backend");
     for _ in 0..2 {
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
         f.node.lock().expect("fixture").height += 2;
     }
     let s = get(&f.app, &id).await?;
@@ -1515,7 +1526,7 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
     assert_eq!(s["active_sends"], true);
     assert_eq!(s["broadcast_calls"], 3);
     f.node.lock().expect("fixture").returned_receipt = None;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     assert_eq!(get(&f.app, &id).await?["broadcast_calls"], 4);
     assert!(
         f.node
@@ -1555,8 +1566,7 @@ async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Resul
     .execute(&f.pool)
     .await?;
     let lane = f.lane.clone();
-    let pool = f.pool.clone();
-    let mut pass = tokio::spawn(async move { worker::observe_once(&pool, &lane).await });
+    let mut pass = tokio::spawn(async move { lane.observe_once().await });
     gate.entered.notified().await;
     tokio::select! {
         result = &mut pass => { result??; eyre::bail!("observer finished before stalled receipt was released"); }
@@ -1578,14 +1588,14 @@ async fn receipt_observation_finishes_across_page_boundaries() -> eyre::Result<(
     for i in 0..65 {
         post(&f.app, &format!("page-{i}"), body.clone()).await?;
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut node = f.node.lock().expect("fixture");
         assert_eq!(node.sends.len(), 65);
         node.mine();
         node.finalized = node.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let finals: i64 = sqlx::query_scalar("SELECT count(*) FROM intents WHERE stage='final'")
         .fetch_one(&f.pool)
         .await?;
@@ -1599,14 +1609,14 @@ async fn receipt_batch_walks_each_shared_parent_once() -> eyre::Result<()> {
     let body = intent("slow", address(KEY_A)?);
     let first = post(&f.app, "first", body.clone()).await?;
     let second = post(&f.app, "second", body).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.height += 3;
         n.ancestor_reads = 0;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let reads = f.node.lock().expect("fixture").ancestor_reads;
 
     assert_eq!(get(&f.app, &first).await?["stage"], "included");
@@ -1619,7 +1629,7 @@ async fn receipt_batch_walks_each_shared_parent_once() -> eyre::Result<()> {
 async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let signed = get(&f.app, &id).await?;
     {
         let mut n = f.node.lock().expect("fixture");
@@ -1633,7 +1643,7 @@ async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
         r["effectiveGasPrice"] = json!("0xd");
         n.returned_receipt = Some(r);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let s = get(&f.app, &id).await?;
     assert_eq!(s["stage"], "disputed");
     assert_eq!(s["reason"], "receipt_mismatch");
@@ -1647,7 +1657,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
     let f = LaneFixture::new(4).await?;
     f.node.lock().expect("fixture").estimate = 1_800_000;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let s = get(&f.app, &id).await?;
     {
         let n = f.node.lock().expect("fixture");
@@ -1666,7 +1676,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
     }
     let body = intent("slow", address(KEY_A)?);
     let above_profile = post(&f.app, "above-profile", body.clone()).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let refused = get(&f.app, &above_profile).await?;
     assert_eq!(refused["reason"], "gas_limit_exceeded");
     assert_eq!(refused["nonce"], Value::Null);
@@ -1676,7 +1686,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
         n.estimate = 1_666_666;
     }
     let at_limit = post(&f.app, "at-limit", body).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let accepted = get(&f.app, &at_limit).await?;
     assert_eq!(accepted["nonce"], "0");
     assert_eq!(accepted["broadcast_calls"], 1);
@@ -1687,7 +1697,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
 async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Result<()> {
     let f = LaneFixture::new(1).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let before = get(&f.app, &id).await?;
     assert_eq!(before["reason"], "attempt_budget_exhausted");
     assert_eq!(before["history"], json!([]));
@@ -1713,8 +1723,8 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
         n.branch += 1;
         assert_ne!(old, n.hash(n.finalized).to_string());
     }
-    worker::send_once(&f.pool, &f.lane).await?;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
+    f.lane.observe_once().await?;
     let s = get(&f.app, &id).await?;
     assert_eq!(s["active_sends"], false);
     assert_eq!(s["lane_frozen"], true);
@@ -1723,7 +1733,7 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
         s["revision"].as_i64(),
         before["revision"].as_i64().map(|n| n + 1)
     );
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &id).await?["revision"], s["revision"]);
     f.close().await
 }
@@ -1732,14 +1742,14 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
 async fn unavailable_parent_preserves_verified_descendants() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "partial-proof", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.height += 2;
         n.missing_parent = Some(1);
     }
-    let error = worker::observe_once(&f.pool, &f.lane).await.unwrap_err();
+    let error = f.lane.observe_once().await.unwrap_err();
     assert!(error.to_string().contains("missing ancestor"), "{error}");
     let provisional = get(&f.app, &id).await?;
     assert_eq!(provisional["stage"], "included");
@@ -1749,7 +1759,7 @@ async fn unavailable_parent_preserves_verified_descendants() -> eyre::Result<()>
         n.missing_parent = None;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &id).await?["stage"], "final");
     f.close().await
 }
@@ -1760,26 +1770,26 @@ async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> 
     let body = intent("slow", address(KEY_A)?);
     let bad = post(&f.app, "legacy", body.clone()).await?;
     let good = post(&f.app, "valid", body).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let old = get(&f.app, &bad).await?;
     assert_eq!(old["stage"], "final");
     let id: uuid::Uuid = serde_json::from_value(old["id"].clone())?;
     sqlx::query("UPDATE intents SET receipt=receipt || '{\"gasUsed\":\"0x6271\",\"cumulativeGasUsed\":\"0x6271\"}'::jsonb WHERE id=$1")
         .bind(id).execute(&f.pool).await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     let disputed = get(&app, &bad).await?;
     assert_eq!(disputed["stage"], "disputed");
     assert_eq!(disputed["reason"], "receipt_mismatch");
     assert_eq!(disputed["finality"], "unconfirmed");
     assert_eq!(disputed["lane_frozen"], true);
     assert_eq!(get(&app, &good).await?["stage"], "final");
-    let reopened = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let reopened = f.reopen().await?;
     assert_eq!(
         get(&reopened, &bad).await?["revision"],
         disputed["revision"]
@@ -1803,7 +1813,7 @@ async fn restart_disputes_receipts_that_conflict_with_saved_observations() -> ey
             .bind(change)
             .execute(&f.pool)
             .await?;
-        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let app = f.reopen().await?;
         let view = get(&app, &path).await?;
         assert_eq!(view["stage"], "disputed");
         assert_eq!(view["lane_frozen"], true);
@@ -1822,11 +1832,11 @@ async fn restart_restores_compatible_optional_receipt_evidence_once() -> eyre::R
     )
     .execute(&f.pool)
     .await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     let restored = get(&app, &path).await?;
     assert_eq!(restored["stage"], "final");
     assert_eq!(restored["receipt"]["type"], "0x2");
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &path).await?["revision"], restored["revision"]);
     f.close().await
 }
@@ -1835,13 +1845,13 @@ async fn restart_restores_compatible_optional_receipt_evidence_once() -> eyre::R
 async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "recover", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.height += 1;
         n.advance_with_gas_limit(25_199);
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let pending = get(&f.app, &id).await?;
     assert_eq!(pending["reason"], "waiting_for_gas_limit");
     assert_eq!(pending["stage"], "tracking");
@@ -1850,7 +1860,7 @@ async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::
         .lock()
         .expect("fixture")
         .advance_with_gas_limit(25_200);
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     assert_eq!(get(&f.app, &id).await?["broadcast_calls"], 2);
     {
         let n = f.node.lock().expect("fixture");
@@ -1870,7 +1880,7 @@ async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<
             node.height += 2;
             node.block_fee_override = Some((node.height, 30));
         }
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
         let view = get(&f.app, &path).await?;
         assert_eq!(view["broadcast_calls"], 1);
         assert_eq!(view["reason"], "waiting_for_base_fee");
@@ -1881,7 +1891,7 @@ async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<
         // Equality at the cap is eligible for inclusion.
         node.block_fee_override = Some((node.height, 12));
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let view = get(&f.app, &path).await?;
     assert_eq!(view["broadcast_calls"], 2);
     {
@@ -1896,7 +1906,7 @@ async fn base_fee_spike_preserves_retry_budget_until_recovery() -> eyre::Result<
 async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "wrong-price", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let sent = get(&f.app, &id).await?;
     {
         let mut n = f.node.lock().expect("fixture");
@@ -1909,7 +1919,7 @@ async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
         r["effectiveGasPrice"] = json!("0x8");
         n.returned_receipt = Some(r);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let observed = get(&f.app, &id).await?;
     assert_eq!(observed["stage"], "disputed");
     assert_eq!(observed["reason"], "receipt_fee_conflict");
@@ -1921,19 +1931,19 @@ async fn effective_price_must_match_the_inclusion_block() -> eyre::Result<()> {
 async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "legacy-fee", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let old = get(&f.app, &id).await?;
     assert_eq!(old["stage"], "final");
     // Earlier senders kept the block hash and milestone without its base fee.
     sqlx::query("UPDATE observations SET evidence=evidence-'base_fee_per_gas' WHERE evidence ? 'base_fee_per_gas'")
         .execute(&f.pool).await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     let awaiting = get(&app, &id).await?;
     assert_eq!(awaiting["stage"], "included");
     assert_eq!(awaiting["reason"], "rechecking_block_fee");
@@ -1942,9 +1952,9 @@ async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyr
     assert_eq!(awaiting["lane_frozen"], false);
     // Receipt endpoint may no longer retain the transaction.
     f.node.lock().expect("fixture").hide_receipts = true;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&app, &id).await?["stage"], "final");
-    let still_final = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let still_final = f.reopen().await?;
     assert_eq!(get(&still_final, &id).await?["stage"], "final");
     f.close().await
 }
@@ -1953,7 +1963,7 @@ async fn legacy_final_without_a_block_fee_rechecks_before_republication() -> eyr
 async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "clipped-tip", intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let sent = get(&f.app, &id).await?;
     {
         let mut n = f.node.lock().expect("fixture");
@@ -1970,7 +1980,7 @@ async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
         r["effectiveGasPrice"] = json!("0xc");
         n.returned_receipt = Some(r);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &id).await?;
     assert_eq!(view["stage"], "final");
     assert_eq!(view["receipt"]["effectiveGasPrice"], "0xc");
@@ -1979,7 +1989,7 @@ async fn inclusion_base_fee_can_clip_the_signed_tip() -> eyre::Result<()> {
 
 async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     Ok(path)
 }
 
@@ -1989,22 +1999,22 @@ async fn only_eligible_retries_poll_receipts_in_the_send_worker() -> eyre::Resul
     for key in ["a", "b", "c", "d"] {
         post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
     }
-    worker::send_once(&f.pool, &f.lane).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
+    f.lane.send_once().await?;
     assert_eq!(f.node.lock().expect("fixture").receipt_reads, 0);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         assert_eq!((n.receipt_reads, n.sends.len()), (4, 4));
         n.height += 1;
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let mut n = f.node.lock().expect("fixture");
         assert_eq!((n.receipt_reads, n.sends.len()), (4, 4));
         n.height += 1;
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     {
         let n = f.node.lock().expect("fixture");
         assert_eq!((n.receipt_reads, n.sends.len()), (8, 8));
@@ -2036,7 +2046,7 @@ async fn inconsistent_log_bloom_disputes_receipt_before_publication() -> eyre::R
         receipt["logsBloom"] = json!(primitives::Bloom::ZERO);
         n.returned_receipt = Some(receipt);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &path).await?;
     assert_eq!(view["stage"], "disputed");
     assert_eq!(view["lane_frozen"], true);
@@ -2071,7 +2081,7 @@ async fn duplicate_and_descending_log_indices_cannot_be_published() -> eyre::Res
             ]);
             n.returned_receipt = Some(receipt);
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         let view = get(&f.app, &path).await?;
         assert_eq!(view["stage"], "disputed");
         assert_eq!(view["reason"], "receipt_mismatch");
@@ -2095,11 +2105,11 @@ async fn log_enrichment_checks_indices_across_observations_and_restart() -> eyre
     };
     receipt["logs"] = json!([event_log(Some(0xf)), event_log(None)]);
     f.node.lock().expect("fixture").returned_receipt = Some(receipt.clone());
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["canonicality"], "canonical");
     receipt["logs"] = json!([event_log(None), event_log(Some(0xf))]);
     f.node.lock().expect("fixture").returned_receipt = Some(receipt);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["reason"], "conflicting_receipt");
     f.close().await?;
 
@@ -2111,7 +2121,7 @@ async fn log_enrichment_checks_indices_across_observations_and_restart() -> eyre
         .bind(json!([event_log(Some(2)), event_log(Some(2))]))
         .execute(&f.pool)
         .await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &path).await?["stage"], "disputed");
     f.close().await
 }
@@ -2123,7 +2133,7 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["stage"], "final");
     Ok(path)
 }
@@ -2139,7 +2149,7 @@ async fn consumed_nonce_with_missing_receipt_keeps_native_hold() -> eyre::Result
         n.finalized = n.height;
         n.hide_receipts = true;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let second = submit_and_send(&f, "second").await?;
     assert_eq!(
         get(&f.app, &first).await?["reason"],
@@ -2149,8 +2159,8 @@ async fn consumed_nonce_with_missing_receipt_keeps_native_hold() -> eyre::Result
     assert_eq!(waiting["reason"], "waiting_for_native_funds");
     assert_eq!(waiting["broadcast_calls"], 0);
     f.node.lock().expect("fixture").hide_receipts = false;
-    worker::observe_once(&f.pool, &f.lane).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
+    f.lane.send_once().await?;
     assert_eq!(get(&f.app, &first).await?["stage"], "final");
     let sent = get(&f.app, &second).await?;
     assert_eq!(sent["nonce"], "1");
@@ -2168,7 +2178,7 @@ async fn upgraded_lane_proves_older_nonce_ownership_before_using_checkpoint() ->
     sqlx::query("UPDATE intents SET calls=0,owned=false WHERE idem_key='first-final'")
         .execute(&f.pool)
         .await?;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let disputed = get(&f.app, &path).await?;
     assert_eq!(disputed["lane_frozen"], true);
     assert_eq!(
@@ -2201,8 +2211,8 @@ async fn concurrent_checkpoint_keeps_the_report_that_proved_a_fork() -> eyre::Re
             .execute(&mut *other)
             .await?;
 
-        let (pool, lane) = (f.pool.clone(), f.lane.clone());
-        let send = tokio::spawn(async move { worker::send_once(&pool, &lane).await });
+        let lane = f.lane.clone();
+        let send = tokio::spawn(async move { lane.send_once().await });
         // Commit the competing pin only after the sender has read the old pins and requested the lock.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -2237,13 +2247,15 @@ async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre:
         let accounts = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
             "senders":[{"address":address(KEY_A)?,"key_env":"A","fee_ceiling_wei":"3000000000000000"},
                        {"address":address(KEY_B)?,"key_env":"B","fee_ceiling_wei":"3000000000000000"}]}]);
-        let lanes = config::lanes(&accounts.to_string(), |key| match key {
-            "RPC" => Some(f.rpc_url.clone()),
-            "A" => Some(KEY_A.to_owned()),
-            "B" => Some(KEY_B.to_owned()),
-            _ => None,
-        })?;
-        let app = api::router(f.pool.clone(), lanes.clone()).await?;
+        let load = || {
+            config::lanes(&accounts.to_string(), |key| match key {
+                "RPC" => Some(f.rpc_url.clone()),
+                "A" => Some(KEY_A.to_owned()),
+                "B" => Some(KEY_B.to_owned()),
+                _ => None,
+            })
+        };
+        let (app, lanes) = load()?.restore(f.pool.clone()).await?.into_parts();
         let first = submit_and_finalize(&f).await?;
         {
             let mut node = f.node.lock().expect("fixture");
@@ -2254,21 +2266,21 @@ async fn finalized_hash_conflict_quarantines_all_senders_on_one_chain() -> eyre:
             node.mined.clear();
         }
         let second = post(&app, "second-sender", intent("slow", address(KEY_B)?)).await?;
-        worker::send_once(&f.pool, &lanes[1]).await?;
+        lanes[1].send_once().await?;
         {
             let mut node = f.node.lock().expect("fixture");
             node.mine();
             node.height = reported_height;
             node.finalized = reported_height;
         }
-        worker::observe_once(&f.pool, &lanes[1]).await?;
+        lanes[1].observe_once().await?;
         let a = get(&app, &first).await?;
         let b = get(&app, &second).await?;
         assert_eq!(a["stage"], "disputed");
         assert_eq!(a["reason"], "finalized_history_conflict");
         assert_eq!(b["stage"], "included");
         assert_eq!(b["lane_frozen"], true);
-        let reopened = api::router(f.pool.clone(), lanes).await?;
+        let (reopened, _) = load()?.restore(f.pool.clone()).await?.into_parts();
         assert_eq!(get(&reopened, &first).await?, a);
         f.close().await?;
     }
@@ -2291,14 +2303,14 @@ async fn sibling_freeze_advances_the_polling_revision_once() -> eyre::Result<()>
         receipt["status"] = json!("0x2");
         n.returned_receipt = Some(receipt);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let after = get(&f.app, &sibling).await?;
     assert_eq!(before["active_sends"], true);
     assert_eq!(after["active_sends"], false);
     assert_eq!(after["lane_frozen"], true);
     assert!(after["revision"].as_i64().unwrap() > before["revision"].as_i64().unwrap());
     assert_eq!(after["lane_revision"], 1);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &sibling).await?["revision"], after["revision"]);
     f.close().await
 }
@@ -2313,14 +2325,14 @@ async fn frozen_lane_keeps_observing_other_sent_requests() -> eyre::Result<()> {
         .bind(id)
         .execute(&f.pool)
         .await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &first).await?["stage"], "disputed");
     {
         let mut n = f.node.lock().expect("fixture");
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&app, &sibling).await?;
     assert_eq!(view["canonicality"], "canonical");
     assert_eq!(view["stage"], "included");
@@ -2335,24 +2347,28 @@ async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::R
     let (_, rpc, server) = serve(31338).await?;
     let profile = json!([{"name":"fast","chain_id":31338,"rpc_env":"RPC","finality":"finalized_head","retry_heads":2,
         "senders":[{"address":address(KEY_B)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000"}]}]);
-    let other = config::lanes(&profile.to_string(), |k| match k {
-        "KEY" => Some(KEY_B.to_owned()),
-        "RPC" => Some(rpc.clone()),
-        _ => None,
-    })?;
+    let other = || {
+        config::lanes(&profile.to_string(), |k| match k {
+            "KEY" => Some(KEY_B.to_owned()),
+            "RPC" => Some(rpc.clone()),
+            _ => None,
+        })
+    };
     // An idle lane can be omitted. Later its work needs the original chain and signer.
-    drop(api::router(f.pool.clone(), other.clone()).await?);
+    drop(other()?.restore(f.pool.clone()).await?);
     let path = submit_and_send(&f, "in-flight").await?;
     for stage in ["tracking", "final"] {
-        let error = api::router(f.pool.clone(), other.clone())
+        let error = other()?
+            .restore(f.pool.clone())
             .await
+            .map(|_| ())
             .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains(&format!("chain 31337 sender {}", address(KEY_A)?))
         );
-        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let app = f.reopen().await?;
         assert_eq!(get(&app, &path).await?["stage"], stage);
         if stage == "tracking" {
             {
@@ -2360,7 +2376,7 @@ async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::R
                 n.mine();
                 n.finalized = n.height;
             }
-            worker::observe_once(&f.pool, &f.lane).await?;
+            f.lane.observe_once().await?;
         }
     }
     server.abort();
@@ -2379,11 +2395,11 @@ async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Re
                 n.mine();
                 n.finalized = 3;
             }
-            worker::observe_once(&f.pool, &f.lane).await?;
+            f.lane.observe_once().await?;
             for stale in [0, 2] {
                 // Height 0 has no retained proof; height 2 matches the published final.
                 f.node.lock().expect("fixture").finalized = stale;
-                worker::observe_once(&f.pool, &f.lane).await?;
+                f.lane.observe_once().await?;
                 assert_eq!(get(&f.app, &path).await?, original);
                 let height: String =
                     sqlx::query_scalar("SELECT checkpoint->>'height' FROM sender_lanes")
@@ -2398,7 +2414,7 @@ async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Re
             n.branched_at = n.finalized;
             n.nonce_unavailable = true;
         }
-        assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+        assert!(f.lane.observe_once().await.is_err());
         let view = get(&f.app, &path).await?;
         assert_eq!(view["stage"], "disputed");
         assert_eq!(view["reason"], "finalized_history_conflict");
@@ -2430,7 +2446,7 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
         n.finalized = 1;
         n.mine();
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let original = get(&f.app, &first).await?;
     assert_eq!(original["stage"], "final");
     assert_eq!(original["lane_frozen"], false);
@@ -2440,7 +2456,7 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
     assert!(provisional["receipt"].is_object());
     // First establish the compatible inclusion, then ask a stale fork to retract it.
     f.node.lock().expect("fixture").branch = 0;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let compatible = get(&f.app, &second).await?;
     assert_eq!(compatible["canonicality"], "canonical");
     {
@@ -2448,7 +2464,7 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
         n.branch = 1;
         n.hide_receipts = true;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let unchanged = get(&f.app, &second).await?;
     assert_eq!(unchanged["canonicality"], "canonical");
     assert_eq!(unchanged["receipt"], compatible["receipt"]);
@@ -2457,7 +2473,7 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
         n.branch = 0;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &second).await?["stage"], "final");
     f.close().await
 }
@@ -2467,7 +2483,7 @@ async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "move").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let a = get(&f.app, &path).await?;
     let b_hash = {
         let mut n = f.node.lock().expect("fixture");
@@ -2479,7 +2495,7 @@ async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result
         n.missing_parent = Some(3);
         n.hash(3)
     };
-    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    assert!(f.lane.observe_once().await.is_err());
     let partial = get(&f.app, &path).await?;
     assert_eq!(partial["receipt"], a["receipt"]);
     assert!(
@@ -2496,7 +2512,7 @@ async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result
         n.finalized = n.height;
     }
     for _ in 0..3 {
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
     }
     let view = get(&f.app, &path).await?;
     f.close().await?;
@@ -2547,10 +2563,10 @@ async fn legacy_final_conflict_remains_disputed() -> eyre::Result<()> {
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["stage"], "final");
     sqlx::query("UPDATE observations SET evidence=evidence-'base_fee_per_gas' WHERE evidence ? 'base_fee_per_gas'").execute(&f.pool).await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_fee");
     {
         let mut n = f.node.lock().expect("fixture");
@@ -2560,7 +2576,7 @@ async fn legacy_final_conflict_remains_disputed() -> eyre::Result<()> {
         n.height += 1;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&app, &path).await?;
     f.close().await?;
     assert_eq!(view["lane_frozen"], true);
@@ -2577,16 +2593,16 @@ async fn adding_matching_optional_type_keeps_the_lane_open() -> eyre::Result<()>
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "type").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &path).await?;
     let mut r = view["receipt"].clone();
     assert!(r.get("type").is_none());
     r["type"] = json!("0x2");
     f.node.lock().expect("fixture").returned_receipt = Some(r);
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let enriched = get(&f.app, &path).await?;
     f.node.lock().expect("fixture").returned_receipt = None;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &path).await?;
     assert_eq!(enriched["revision"], view["revision"]);
     f.close().await?;
@@ -2606,7 +2622,7 @@ async fn consumed_finalized_nonce_does_not_consume_retry_budget() -> eyre::Resul
         n.finalized = n.height;
         n.hide_receipts = true;
     }
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     let view = get(&f.app, &path).await?;
     let checkpoint: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
         .fetch_one(&f.pool)
@@ -2635,7 +2651,7 @@ async fn finalized_audit_reconciles_advancing_nonce_without_new_sends() -> eyre:
         n.finalized = n.height;
     }
     for _ in 0..2 {
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
     }
     let view = get(&f.app, &path).await?;
     let checkpoint: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
@@ -2660,17 +2676,17 @@ async fn saved_receipt_progresses_during_receipt_only_outage() -> eyre::Result<(
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "partial-outage").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&f.app, &path).await?["canonicality"], "canonical");
     {
         let mut n = f.node.lock().expect("fixture");
         n.finalized = n.height;
         n.receipt_unavailable = true;
     }
-    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    assert!(f.lane.observe_once().await.is_err());
     let view = get(&f.app, &path).await?;
     // The final receipt no longer needs a receipt lookup. Checkpoint audits continue.
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let nonce: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
         .fetch_one(&f.pool)
         .await?;
@@ -2697,7 +2713,7 @@ async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
         r["cumulativeGasUsed"] = json!(format!("{:#x}", 2_000_001));
         n.returned_receipt = Some(r);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let v = get(&f.app, &path).await?;
     f.close().await?;
     assert_eq!(
@@ -2728,7 +2744,7 @@ async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre:
             r["cumulativeGasUsed"] = json!(cumulative);
             n.returned_receipt = Some(r);
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         let view = get(&f.app, &path).await?;
         assert_eq!(view["stage"], "disputed");
         assert_eq!(view["reason"], "receipt_gas_conflict");
@@ -2746,24 +2762,24 @@ async fn missing_legacy_gas_proof_waits_for_the_published_final_block() -> eyre:
         n.mine();
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     sqlx::query(
         "UPDATE observations SET evidence=evidence-'block_gas_used'-'block_gas_limit'
         WHERE evidence->>'finality'='finalized'",
     )
     .execute(&f.pool)
     .await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_gas");
     {
         let mut n = f.node.lock().expect("fixture");
         n.finalized = 1;
         n.hide_receipts = true;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&app, &path).await?["reason"], "rechecking_block_gas");
     f.node.lock().expect("fixture").finalized = 2;
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     assert_eq!(get(&app, &path).await?["stage"], "final");
     {
         let mut n = f.node.lock().expect("fixture");
@@ -2771,7 +2787,7 @@ async fn missing_legacy_gas_proof_waits_for_the_published_final_block() -> eyre:
         n.branch += 1;
         n.balance_unavailable = true;
     }
-    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+    assert!(f.lane.observe_once().await.is_err());
     assert_eq!(
         get(&app, &path).await?["reason"],
         "finalized_history_conflict"
@@ -2784,7 +2800,7 @@ async fn two_inclusions_on_one_branch_dispute_the_same_attempt() -> eyre::Result
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "duplicate-on-branch").await?;
     f.node.lock().expect("fixture").mine();
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let mut second = get(&f.app, &path).await?["receipt"].clone();
     {
         let mut n = f.node.lock().expect("fixture");
@@ -2795,7 +2811,7 @@ async fn two_inclusions_on_one_branch_dispute_the_same_attempt() -> eyre::Result
         second["blockNumber"] = json!("0x3");
         n.returned_receipt = Some(second);
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let view = get(&f.app, &path).await?;
     assert_eq!(view["stage"], "disputed");
     assert_eq!(view["reason"], "block_membership_conflict");
@@ -2830,13 +2846,13 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
     f.node.lock().expect("fixture").pool.clear();
     for height in [6, 7, 8] {
         f.node.lock().expect("fixture").height = height;
-        worker::send_once(&f.pool, &f.lane).await?;
+        f.lane.send_once().await?;
         assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 1);
     }
     let independent = submit_and_send(&f, "independent").await?;
     assert_eq!(get(&f.app, &independent).await?["broadcast_calls"], 1);
-    let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
-    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    let profiles = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+    let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
     {
         let mut n = f.node.lock().expect("fixture");
         n.branch = 1;
@@ -2844,7 +2860,7 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
     }
     for (height, calls) in [(6, 1), (6, 1), (7, 1), (8, 2), (8, 2)] {
         f.node.lock().expect("fixture").height = height;
-        worker::send_once(&f.pool, &lane).await?;
+        lane.send_once().await?;
         let view = get(&app, &path).await?;
         assert_eq!(view["broadcast_calls"], calls);
         assert_eq!(view["attempt_hashes"], original["attempt_hashes"]);
@@ -2870,14 +2886,14 @@ async fn ambiguous_estimate_cannot_authorize_or_permanently_refuse_a_send() -> e
     let path = post(&f.app, "mixed", intent("slow", address(KEY_A)?)).await?;
     f.node.lock().expect("fixture").ambiguous_estimate = true;
 
-    assert!(worker::send_once(&f.pool, &f.lane).await.is_err());
+    assert!(f.lane.send_once().await.is_err());
     let first = get(&f.app, &path).await?;
     assert_eq!(first["stage"], "accepted");
     assert_eq!(first["nonce"], Value::Null);
     assert_eq!(first["broadcast_calls"], 0);
 
     f.node.lock().expect("fixture").ambiguous_estimate = false;
-    worker::send_once(&f.pool, &f.lane).await?;
+    f.lane.send_once().await?;
     assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 1);
     f.close().await
 }
@@ -2888,7 +2904,7 @@ async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<(
         let f = LaneFixture::new(4).await?;
         let path = submit_and_send(&f, "conflict").await?;
         f.node.lock().expect("fixture").mine();
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         let mut receipt = get(&f.app, &path).await?["receipt"].clone();
         assert_eq!(receipt["status"], "0x1");
         receipt["status"] = json!("0x0");
@@ -2908,7 +2924,7 @@ async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<(
             n.returned_receipt = Some(receipt);
         }
 
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         let view = get(&f.app, &path).await?;
         assert_eq!(view["stage"], "disputed");
         assert_eq!(view["lane_frozen"], true);
@@ -2935,11 +2951,11 @@ async fn same_hash_different_transactions_prevents_finality_even_after_restart()
         let path = submit_and_send(&f, "conflict").await?;
         f.node.lock().expect("fixture").mine();
         if restart {
-            worker::observe_once(&f.pool, &f.lane).await?;
+            f.lane.observe_once().await?;
             assert_eq!(get(&f.app, &path).await?["stage"], "included");
         }
-        let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
-        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+        let profiles = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+        let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
         {
             let mut n = f.node.lock().expect("fixture");
             assert_eq!(n.mined.len(), 1);
@@ -2951,7 +2967,7 @@ async fn same_hash_different_transactions_prevents_finality_even_after_restart()
             n.omit_finalized_transactions = true;
         }
 
-        let result = worker::observe_once(&f.pool, &lane).await;
+        let result = lane.observe_once().await;
         assert_eq!(result.is_err(), restart);
         let v = get(&app, &path).await?;
         assert_ne!(v["stage"], "final");
@@ -2981,9 +2997,9 @@ async fn finalized_block_contents_survive_cached_send_path_and_idle_restart() ->
         f.node.lock().expect("fixture").omit_finalized_transactions = true;
 
         if restart {
-            let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
-            let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
-            worker::observe_once(&f.pool, &lane).await?;
+            let profiles = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+            let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
+            lane.observe_once().await?;
             assert_eq!(get(&app, &path).await?["stage"], "disputed");
         } else {
             let next = submit_and_send(&f, "new-request").await?;
@@ -3010,21 +3026,21 @@ async fn regressed_finalized_head_checks_the_original_block_after_restart() -> e
             }
             n.finalized = n.height;
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         assert_eq!(get(&f.app, &path).await?["stage"], "final");
         {
             let mut n = f.node.lock().expect("fixture");
             n.height = 5;
             n.finalized = n.height;
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
-        let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
-        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+        f.lane.observe_once().await?;
+        let profiles = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+        let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
         f.node.lock().expect("fixture").finalized = 2;
-        worker::observe_once(&f.pool, &lane).await?;
+        lane.observe_once().await?;
         assert_eq!(get(&app, &path).await?["stage"], "final");
         f.node.lock().expect("fixture").omit_finalized_transactions = true;
-        worker::observe_once(&f.pool, &lane).await?;
+        lane.observe_once().await?;
         let conflict = get(&app, &path).await?;
         assert_eq!(conflict["stage"], "disputed");
         assert_eq!(conflict["reason"], "finalized_history_conflict");
@@ -3045,7 +3061,7 @@ async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> ey
             n.mine();
             n.finalized = n.height;
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         for path in [&first, &second] {
             assert_eq!(get(&f.app, path).await?["stage"], "final");
         }
@@ -3059,7 +3075,7 @@ async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> ey
                 n.mined.reverse();
             }
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         for path in [&first, &second] {
             assert_eq!(get(&f.app, path).await?["stage"], "disputed");
         }
@@ -3089,7 +3105,7 @@ async fn restart_requires_a_finalized_assessment_and_its_pinned_anchor() -> eyre
                 n.finalized = n.height;
             }
         }
-        worker::observe_once(&f.pool, &f.lane).await?;
+        f.lane.observe_once().await?;
         let original = get(&f.app, &path).await?;
         let corrupt = match case {
             "promoted" => {
@@ -3114,12 +3130,12 @@ async fn restart_requires_a_finalized_assessment_and_its_pinned_anchor() -> eyre
             sqlx::query(corrupt).execute(&f.pool).await?.rows_affected(),
             1
         );
-        let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let app = f.reopen().await?;
         let view = get(&app, &path).await?;
         assert_eq!(view["stage"], "disputed", "{case}");
         assert_eq!(view["lane_frozen"], true);
         assert_eq!(view["reason"], "missing_finality_proof");
-        let reopened = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+        let reopened = f.reopen().await?;
         assert_eq!(get(&reopened, &path).await?["revision"], view["revision"]);
         f.close().await?;
     }
@@ -3136,7 +3152,7 @@ async fn restart_keeps_final_when_the_pinned_anchor_precedes_the_checkpoint() ->
         n.height += 1;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
+    f.lane.observe_once().await?;
     let original = get(&f.app, &path).await?;
     assert_eq!(original["stage"], "final");
     {
@@ -3144,8 +3160,8 @@ async fn restart_keeps_final_when_the_pinned_anchor_precedes_the_checkpoint() ->
         n.height += 2;
         n.finalized = n.height;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
-    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    f.lane.observe_once().await?;
+    let app = f.reopen().await?;
     assert_eq!(get(&app, &path).await?, original);
     f.close().await
 }

@@ -168,8 +168,8 @@ mod tests {
             _ => None,
         })?;
         let quote = super::Quote::new(21_000, 5, 2)?;
-        assert_eq!(lanes.len(), 2);
-        for (lane, chain) in lanes.iter().zip([31337, 31338]) {
+        assert_eq!(lanes.profiles().len(), 2);
+        for (lane, chain) in lanes.profiles().iter().zip([31337, 31338]) {
             let intent: super::Intent = serde_json::from_value(json!({
                 "network":chain.to_string(), "sender":sender, "to":primitives::Address::ZERO,
                 "value":"17", "data":"0xabcd"

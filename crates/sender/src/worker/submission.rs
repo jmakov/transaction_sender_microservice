@@ -5,7 +5,8 @@ use futures_util::{StreamExt, stream};
 use sqlx::Row;
 
 /// Run one bounded pass. Transport failures preserve ownership, budget and stored bytes.
-pub async fn send_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
+pub(super) async fn send_once(restored: &config::RestoredLane) -> eyre::Result<()> {
+    let (pool, l) = restored.parts();
     store::expire(pool, l).await?;
     let rows=sqlx::query("SELECT id,stage,body,hash,calls,coalesce(retry_from_head,last_send_head)::text AS retry_from,retry_tip
         FROM intents JOIN sender_lanes USING (chain,sender) WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')

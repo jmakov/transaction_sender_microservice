@@ -239,10 +239,8 @@ pub(super) async fn audit_checkpoint(
 }
 
 /// Audit checkpoints used by outstanding owners and published finals independently of receipts.
-pub(super) async fn audit_finalized_once(
-    pool: &sqlx::PgPool,
-    l: &config::Lane,
-) -> eyre::Result<()> {
+pub(super) async fn audit_finalized_once(restored: &config::RestoredLane) -> eyre::Result<()> {
+    let (pool, l) = restored.parts();
     let audit_required: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM sender_lanes l JOIN intents i USING(chain,sender)
         WHERE chain=$1 AND sender=$2 AND l.checkpoint IS NOT NULL

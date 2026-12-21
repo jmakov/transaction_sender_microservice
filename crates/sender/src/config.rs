@@ -3,6 +3,9 @@ use alloy::primitives;
 use eyre::{OptionExt, WrapErr};
 use std::collections;
 
+mod startup;
+pub use startup::{RestoredLane, RestoredLanes, Running};
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
@@ -50,8 +53,7 @@ fn default_max_outstanding_requests() -> u32 {
 }
 
 /// Runtime capabilities for one chain/account pair. The signer and RPC URL stay private.
-#[derive(Clone)]
-pub struct Lane {
+pub(crate) struct Lane {
     pub(crate) name: String,
     pub(crate) chain: u64,
     pub(crate) address: primitives::Address,
@@ -65,8 +67,32 @@ pub struct Lane {
     pub(crate) max_broadcast_calls: i32,
     pub(crate) max_outstanding_requests: u32,
 }
-/// Parse profiles and resolve only the environment entries they name. Validates the derived address.
-pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Result<Vec<Lane>> {
+
+/// Validated profiles awaiting reconciliation with a specific sender database.
+///
+/// ```compile_fail,E0599
+/// use transaction_sender::config;
+/// fn skip_restore(configured: config::ConfiguredLanes) {
+///     configured.start();
+/// }
+/// ```
+pub struct ConfiguredLanes(Vec<Lane>);
+
+impl ConfiguredLanes {
+    /// Inspect the validated identities before restoring the complete set.
+    pub(crate) fn profiles(&self) -> &[Lane] {
+        &self.0
+    }
+}
+
+/// Parse profiles and resolve only the environment entries they name.
+///
+/// # Errors
+/// Returns an error for invalid profiles, missing values or mismatched signer addresses.
+pub fn lanes(
+    profiles: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> eyre::Result<ConfiguredLanes> {
     let profiles: Vec<Profile> =
         serde_json::from_str(profiles).wrap_err("invalid network profiles")?;
     eyre::ensure!(!profiles.is_empty(), "configure a network");
@@ -127,5 +153,5 @@ pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Resu
             });
         }
     }
-    Ok(lanes)
+    Ok(ConfiguredLanes(lanes))
 }

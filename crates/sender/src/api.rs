@@ -4,51 +4,25 @@ use axum::response::IntoResponse;
 use axum::{extract, http, response, routing};
 use serde_json::json;
 use sqlx::Row;
-use std::{collections, sync};
+use std::sync;
 
-#[derive(Clone)]
-struct State {
-    pool: sqlx::PgPool,
-    lanes: sync::Arc<Vec<config::Lane>>,
-}
+type State = sync::Arc<config::RestoredLanes>;
 
-/// Create the HTTP routes. Register the configured lanes before serving requests.
-pub async fn router(pool: sqlx::PgPool, lanes: Vec<config::Lane>) -> eyre::Result<axum::Router> {
-    let configured: collections::HashSet<_> = lanes
-        .iter()
-        .map(|lane| (lane.chain.to_string(), lane.address.to_string()))
-        .collect();
-    let required = sqlx::query_as::<_, (String, String)>(
-        "SELECT chain,sender FROM sender_lanes l WHERE EXISTS (
-            SELECT FROM intents i WHERE (i.chain,i.sender)=(l.chain,l.sender)
-            AND i.stage NOT IN ('expired_before_broadcast','refused')) ORDER BY chain,sender",
-    )
-    .fetch_all(&pool)
-    .await?;
-    for lane in required {
-        eyre::ensure!(
-            configured.contains(&lane),
-            "restore required sender lane for chain {} sender {}",
-            lane.0,
-            lane.1
-        );
-    }
-    crate::store::verify_saved_receipts(&pool).await?;
-    for lane in &lanes {
-        sqlx::query("INSERT INTO sender_lanes(chain,sender) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(lane.chain.to_string())
-            .bind(lane.address.to_string())
-            .execute(&pool)
-            .await?;
-    }
-    Ok(axum::Router::new()
+/// Build routes only for lanes reconciled with the database they will use.
+///
+/// ```compile_fail,E0308
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// fn skip_restore(profiles: config::ConfiguredLanes) {
+///     api::router(profiles);
+/// }
+/// # fn main() {}
+/// ```
+pub(crate) fn router(restored: config::RestoredLanes) -> axum::Router {
+    axum::Router::new()
         .route("/transactions", routing::post(admit))
         .route("/transactions/{id}", routing::get(status))
         .layer(extract::DefaultBodyLimit::max(256 * 1024))
-        .with_state(State {
-            pool,
-            lanes: sync::Arc::new(lanes),
-        }))
+        .with_state(sync::Arc::new(restored))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,7 +80,7 @@ async fn admit(
             "expected Idempotency-Key (1 to 128 characters)",
         ))?;
     let body = serde_json::to_value(&intent)?;
-    let mut tx = state.pool.begin().await?;
+    let mut tx = state.pool().begin().await?;
     const REPLAY: &str = "SELECT id,body FROM intents WHERE idem_key=$1";
     if let Some(row) = sqlx::query(REPLAY)
         .bind(key)
@@ -116,8 +90,9 @@ async fn admit(
         return replay(&row, &body);
     }
     let lane = state
-        .lanes
+        .lanes()
         .iter()
+        .map(config::RestoredLane::config)
         .find(|l| l.name == intent.network && l.address == intent.sender)
         .ok_or(Error::Client(
             http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -227,7 +202,7 @@ async fn status(
         ) AS status",
     )
     .bind(id)
-    .fetch_optional(&s.pool)
+    .fetch_optional(s.pool())
     .await?
     .ok_or(Error::Client(http::StatusCode::NOT_FOUND, "unknown request"))?;
     Ok(axum::Json(status))

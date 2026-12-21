@@ -24,6 +24,8 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 ## Design
 
+Rust callers follow [`ConfiguredLanes → RestoredLanes → Running`](crates/sender/src/config/startup.rs). Use `config::lanes(…)?.restore(pool).await?` and then `start()` to supervise the workers. For manual passes, `into_parts()` returns the router and restored workers together. Each worker uses the database that checked its history. The startup and [router](crates/sender/src/api.rs) doctests cover skipped restoration, pool substitution and repeated startup.
+
 The [worker supervisor](crates/sender/src/worker.rs) runs [submission](crates/sender/src/worker/submission.rs), [receipt observation](crates/sender/src/worker/receipts.rs) and [checkpoint audits](crates/sender/src/worker/checkpoint.rs) on independent schedules. PostgreSQL transactions in [store.rs](crates/sender/src/store.rs) protect ownership and publication across these tasks.
 
 Each chain/sender admits up to 4,096 requests awaiting inclusion. Included receipts count only toward the separate outstanding-request limit (131,072 by default). A stalled finality source can consume that larger allowance. Nonce ownership, fee ceilings and native-balance reservations still govern dispatch.

@@ -7,13 +7,38 @@ mod receipts;
 mod submission;
 
 pub use crate::store::DispatchPermit;
-pub use submission::send_once;
 
-/// Run both observation passes once, including the audit of previously published finals.
-pub async fn observe_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
-    let receipts = receipts::observe_receipts_once(pool, l).await;
-    let audit = checkpoint::audit_finalized_once(pool, l).await;
-    receipts.and(audit)
+impl config::RestoredLane {
+    /// Estimate, sign or retry eligible work using the database restored for this lane.
+    ///
+    /// # Errors
+    /// Reports an incomplete pass on RPC or storage failure.
+    pub async fn send_once(&self) -> eyre::Result<()> {
+        submission::send_once(self).await
+    }
+
+    /// Check provisional receipts and audit finalized history, even if a lookup fails.
+    ///
+    /// # Errors
+    /// Reports an incomplete pass on RPC or storage failure.
+    pub async fn observe_once(&self) -> eyre::Result<()> {
+        let receipts = receipts::observe_receipts_once(self).await;
+        let audit = checkpoint::audit_finalized_once(self).await;
+        receipts.and(audit)
+    }
+
+    /// Run each pass on its own cadence with independent RPC error backoff.
+    pub async fn run(self) {
+        tokio::join!(
+            poll(self.config(), "send", || self.send_once()),
+            poll(self.config(), "receipts", || {
+                receipts::observe_receipts_once(&self)
+            }),
+            poll(self.config(), "finalized_history", || {
+                checkpoint::audit_finalized_once(&self)
+            }),
+        );
+    }
 }
 
 async fn poll<F: Future<Output = eyre::Result<()>>>(
@@ -32,17 +57,4 @@ async fn poll<F: Future<Output = eyre::Result<()>>>(
         }
         tokio::time::sleep(delay).await;
     }
-}
-
-/// Each pass has its own cadence and RPC error backoff.
-pub async fn run(pool: sqlx::PgPool, lane: config::Lane) {
-    tokio::join!(
-        poll(&lane, "send", || send_once(&pool, &lane)),
-        poll(&lane, "receipts", || receipts::observe_receipts_once(
-            &pool, &lane
-        )),
-        poll(&lane, "finalized_history", || {
-            checkpoint::audit_finalized_once(&pool, &lane)
-        }),
-    );
 }
