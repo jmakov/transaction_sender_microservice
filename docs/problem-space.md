@@ -106,7 +106,7 @@ Preflight network calls happen outside the lock. In a short transaction, lock th
 |---|---|
 | [`ConfiguredLanes → RestoredLanes → Running`](../crates/sender/src/config/startup.rs) | Restore every required sender and validate saved receipt projections against the selected database before exposing routes or workers. |
 | [`AcceptedIntent → PreflightedIntent → CommittedAttempt`](../crates/sender/src/store/signing.rs) | Recheck the exact stored body, deadline, fee ceiling, native balance and nonce under lock. Recovery reconciles an existing signature separately. |
-| [`CommittedAttempt → DispatchPermit → send`](../crates/sender/src/store.rs) | One committed claim spends one slot. Even an identical-byte retry needs a new permit. A crash can consume the slot without dispatching. |
+| [`CommittedAttempt → DispatchPermit → send`](../crates/sender/src/store/dispatch.rs) | One committed claim spends one slot. Even an identical-byte retry needs a new permit. A crash can consume the slot without dispatching. |
 | [`UnverifiedBranch → VerifiedBranch`](../crates/sender/src/worker/receipts/branch.rs) | Follow parent links. A link to the saved checkpoint supports provisional assessment. An audited finalized head also authorizes finality through its height. |
 | [`ObservedReceipt → Included → Finalized`](../crates/sender/src/worker/receipts/branch.rs) | Check height, hash and indexed transaction membership. Reject conflicting inclusions. Storage consumes one bound assessment and rechecks the signed envelope and current checkpoint under lock. |
 

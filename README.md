@@ -28,7 +28,7 @@ Rust callers follow [`ConfiguredLanes → RestoredLanes → Running`](crates/sen
 
 The [worker supervisor](crates/sender/src/worker.rs) runs [submission](crates/sender/src/worker/submission.rs), [receipt observation](crates/sender/src/worker/receipts.rs) and [checkpoint audits](crates/sender/src/worker/checkpoint.rs) on independent schedules. PostgreSQL transactions in [store.rs](crates/sender/src/store.rs) protect ownership and publication across these tasks.
 
-New work follows [`AcceptedIntent → PreflightedIntent → CommittedAttempt`](crates/sender/src/store/signing.rs). The signing module owns the key. It checks the stored request again after preflight under the lane and request locks. Recovery checks for intervening receipts and reuses the saved signature. Both paths consume a `CommittedAttempt` to claim one `DispatchPermit`. The [claim and recovery doctests](crates/sender/src/store.rs) check reuse and skipped steps.
+New work follows [`AcceptedIntent → PreflightedIntent → CommittedAttempt`](crates/sender/src/store/signing.rs). The signing module owns the key. It checks the stored request again after preflight under the lane and request locks. [Recovery](crates/sender/src/store.rs) checks for intervening receipts and reuses the saved signature. Both paths consume a `CommittedAttempt` to claim one `DispatchPermit`. Only the [dispatch module](crates/sender/src/store/dispatch.rs) can construct that permit.
 
 Each chain/sender admits up to 4,096 requests awaiting inclusion. Included receipts count only toward the separate outstanding-request limit (131,072 by default). A stalled finality source can consume that larger allowance. Nonce ownership, fee ceilings and native-balance reservations still govern dispatch.
 
