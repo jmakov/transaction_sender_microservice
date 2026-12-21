@@ -1,7 +1,7 @@
 //! Each lane admits later nonces while the independent observation loop follows older attempts.
 use crate::{config, model, rpc, store};
 use alloy::primitives;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::json;
 use sqlx::Row;
 use std::{collections, time};
@@ -451,181 +451,317 @@ async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Re
     Ok(())
 }
 
+const RECEIPT_PAGE_SIZE: u16 = 64;
+const CONCURRENT_RECEIPTS: usize = 16;
+
 /// Publish provisional receipts before querying finality. A null result alone never retracts inclusion.
 async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
-    let rows=sqlx::query("SELECT id,body,hash,ARRAY(
+    let cursor = (
+        pool.clone(),
+        l.chain.to_string(),
+        l.address.to_string(),
+        None::<uuid::Uuid>,
+    );
+    let pages = stream::try_unfold(cursor, |(pool, chain, address, after)| async move {
+        let rows = sqlx::query("SELECT id,body,hash,ARRAY(
          SELECT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id AND o.evidence ? 'receipt'
          UNION SELECT i.receipt WHERE i.receipt IS NOT NULL) AS candidates
-         FROM intents i WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')")
-        .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_all(pool).await?;
-    if rows.is_empty() {
+         FROM intents i WHERE chain=$1 AND sender=$2 AND calls>0 AND stage IN ('tracking','included')
+         AND id >= coalesce($3::uuid,'00000000-0000-0000-0000-000000000000'::uuid)
+         AND id IS DISTINCT FROM $3 ORDER BY id LIMIT $4")
+            .bind(&chain).bind(&address).bind(after).bind(i64::from(RECEIPT_PAGE_SIZE)).fetch_all(&pool).await?;
+        let Some(last) = rows.last() else {
+            return Ok::<_, sqlx::Error>(None);
+        };
+        let next = last.try_get("id")?;
+        Ok(Some((
+            stream::iter(rows.into_iter().map(Ok::<_, sqlx::Error>)),
+            (pool, chain, address, Some(next)),
+        )))
+    });
+    let rows = pages.try_flatten().peekable();
+    tokio::pin!(rows);
+    if rows.as_mut().peek().await.is_none() {
         return Ok(());
     }
     eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
-    let observations = stream::iter(rows)
-        .map(|row| async move {
-            let id: uuid::Uuid = row.try_get("id")?;
-            let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
-            let hash = row.try_get::<String, _>("hash")?.parse()?;
-            let mut candidates: Vec<serde_json::Value> = row.try_get("candidates")?;
-            let error = match fetch_receipt(l, hash).await {
-                Ok(Some(receipt)) => {
-                    if !validate(pool, id, &intent, hash, &receipt).await? {
-                        return Ok((id, Vec::new(), None));
-                    }
-                    candidates.push(serde_json::to_value(receipt)?);
-                    None
+    let (ready, receiver) = tokio::sync::mpsc::channel(CONCURRENT_RECEIPTS);
+    // Keep polling each database transaction even if assessment needs its request lock.
+    // Backpressure applies only after the provisional evidence has committed.
+    let publish = async move {
+        rows.map_err(eyre::Report::from)
+            .try_for_each_concurrent(CONCURRENT_RECEIPTS, |row| {
+                let ready = &ready;
+                async move {
+                    let observation = observe_hash(pool, l, row).await;
+                    ready
+                        .send(observation)
+                        .await
+                        .map_err(|_| eyre::eyre!("receipt assessor closed"))
                 }
-                Ok(None) => None,
-                Err(error) => Some(error),
-            };
-            Ok::<_, eyre::Report>((id, store::candidates(pool, id, candidates).await?, error))
-        })
-        .buffer_unordered(16)
-        .collect::<Vec<_>>()
-        .await;
-    let mut receipts = Vec::new();
-    let mut error = None;
-    for entry in observations {
-        match entry {
-            Ok((id, candidates, receipt_error)) => {
-                if receipt_error.is_some() {
-                    error = receipt_error;
-                }
-                if !candidates.is_empty() {
-                    receipts.push((id, candidates));
-                }
-            }
-            Err(e) => error = Some(e),
-        }
-    }
-    if !receipts.is_empty() {
-        let latest = l.rpc.block("latest").await?;
-        let latest_hash = latest.hash;
-        let finalized = l.rpc.block("finalized").await;
-        #[derive(serde::Deserialize)]
-        struct SavedBlock {
-            height: u64,
-            hash: primitives::B256,
-        }
-        let saved: Option<SavedBlock> = saved_checkpoint(pool, l)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?;
-        let mut blocks: collections::BTreeMap<_, _> = receipts
-            .iter()
-            .flat_map(|(_, candidates)| {
-                candidates
-                    .iter()
-                    .map(|r| (r.block_number.to::<u64>(), None))
             })
-            .collect();
-        if let Ok(f) = &finalized {
-            blocks.insert(f.height(), None);
+            .await
+    };
+    let (published, assessed) = tokio::join!(publish, assess_observations(pool, l, receiver));
+    published.and(assessed)
+}
+
+struct ObservedReceipts {
+    id: uuid::Uuid,
+    candidates: Vec<rpc::Receipt>,
+    lookup_error: Option<eyre::Report>,
+}
+
+async fn assess_observations(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    mut receiver: tokio::sync::mpsc::Receiver<eyre::Result<ObservedReceipts>>,
+) -> eyre::Result<()> {
+    let mut observations = Vec::with_capacity(CONCURRENT_RECEIPTS);
+    let mut error = None;
+    let mut branch = None;
+    let mut inspected = 0;
+    while receiver
+        .recv_many(&mut observations, CONCURRENT_RECEIPTS)
+        .await
+        > 0
+    {
+        // Refresh the pinned heads periodically even if the lane stays continuously busy.
+        if inspected >= usize::from(RECEIPT_PAGE_SIZE) {
+            branch = None;
+            inspected = 0;
         }
-        if let Some(saved) = &saved {
-            blocks.insert(saved.height, None);
-            if let Some(child) = saved.height.checked_add(1) {
-                blocks.insert(child, None);
-            }
-        }
-        let walk = l.rpc.fill_ancestors(latest, &mut blocks).await;
-        let mut verified = None;
-        if let Ok(f) = &finalized
-            && let Some(Some(parent)) = blocks.get(&f.height())
-        {
-            if parent.hash != f.hash {
-                return Err(eyre::eyre!("latest and finalized branches disagree"));
-            }
-            match audit_checkpoint(pool, l, f).await {
-                Ok(true) => verified = Some(f),
-                Ok(false) => {}
+        inspected += observations.len();
+        let mut receipts = Vec::new();
+        for entry in observations.drain(..) {
+            match entry {
+                Ok(request) => {
+                    if let Some(e) = request.lookup_error {
+                        error = Some(e);
+                    }
+                    if !request.candidates.is_empty() {
+                        receipts.push((request.id, request.candidates));
+                    }
+                }
                 Err(e) => error = Some(e),
             }
         }
-        // The child's parent hash also proves the link when the checkpoint body is unavailable.
-        let checkpoint_hash = verified.map(|f| f.hash).or_else(|| {
-            let saved = saved.as_ref()?;
-            let hash = blocks
-                .get(&saved.height)
-                .and_then(Option::as_ref)
-                .map(|b| b.hash)
-                .or_else(|| {
-                    blocks
-                        .get(&saved.height.checked_add(1)?)?
-                        .as_ref()
-                        .map(|b| b.parent_hash)
-                });
-            (hash == Some(saved.hash)).then_some(saved.hash)
-        });
-        let Some(checkpoint) = checkpoint_hash else {
-            tracing::warn!(chain=l.chain,sender=%l.address,head=%latest_hash,event="receipt.unverified_branch");
-            walk?;
-            finalized?;
-            return error.map_or(Ok(()), Err);
-        };
-        'requests: for (id, candidates) in receipts {
-            // Withdraw orphans first. At most one candidate may be on this branch.
-            let mut inclusion: Option<(&rpc::Receipt, &rpc::Block)> = None;
-            for receipt in &candidates {
-                let Some(Some(block)) = blocks.get(&receipt.block_number.to::<u64>()) else {
+        if receipts.is_empty() {
+            continue;
+        }
+        if branch.is_none() {
+            let latest = match l.rpc.block("latest").await {
+                Ok(block) => block,
+                Err(e) => {
+                    error = Some(e);
                     continue;
-                };
-                if block.hash != receipt.block_hash {
-                    store::assess(
-                        pool,
-                        l,
-                        id,
-                        receipt,
-                        block,
-                        store::BranchEvidence::Latest {
-                            checkpoint,
-                            head: latest_hash,
-                        },
-                    )
-                    .await?;
-                } else if let Some((other, _)) = inclusion {
-                    store::dispute(pool, id,
-                        json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
-                        "block_membership_conflict").await?;
-                    continue 'requests;
-                } else {
-                    inclusion = Some((receipt, block));
                 }
+            };
+            let finalized = match l.rpc.block("finalized").await {
+                Ok(block) => Some(block),
+                Err(e) => {
+                    error = Some(e);
+                    None
+                }
+            };
+            branch = Some(ReceiptBranch {
+                latest,
+                finalized,
+                verified_finalized: false,
+                blocks: Default::default(),
+            });
+        }
+        if let Some(pinned) = &mut branch
+            && let Err(e) = assess_ready(pool, l, receipts, pinned).await
+        {
+            error = Some(e);
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+async fn observe_hash(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    row: sqlx::postgres::PgRow,
+) -> eyre::Result<ObservedReceipts> {
+    let id = row.try_get("id")?;
+    let intent = serde_json::from_value(row.try_get("body")?)?;
+    let hash = row.try_get::<String, _>("hash")?.parse()?;
+    let mut candidates: Vec<serde_json::Value> = row.try_get("candidates")?;
+    let error = match fetch_receipt(l, hash).await {
+        Ok(Some(receipt)) => {
+            if !validate(pool, id, &intent, hash, &receipt).await? {
+                return Ok(ObservedReceipts {
+                    id,
+                    candidates: Vec::new(),
+                    lookup_error: None,
+                });
             }
-            let Some((r, block)) = inclusion else {
+            candidates.push(serde_json::to_value(receipt)?);
+            None
+        }
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    Ok(ObservedReceipts {
+        id,
+        candidates: store::candidates(pool, id, candidates).await?,
+        lookup_error: error,
+    })
+}
+
+struct ReceiptBranch {
+    latest: rpc::Block,
+    finalized: Option<rpc::Block>,
+    verified_finalized: bool,
+    blocks: collections::BTreeMap<u64, rpc::Block>,
+}
+
+async fn assess_ready(
+    pool: &sqlx::PgPool,
+    l: &config::Lane,
+    receipts: Vec<(uuid::Uuid, Vec<rpc::Receipt>)>,
+    branch: &mut ReceiptBranch,
+) -> eyre::Result<()> {
+    let latest_hash = branch.latest.hash;
+    let finalized = &branch.finalized;
+    let mut error = None;
+    #[derive(serde::Deserialize)]
+    struct SavedBlock {
+        height: u64,
+        hash: primitives::B256,
+    }
+    let saved: Option<SavedBlock> = saved_checkpoint(pool, l)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?;
+    let mut blocks: collections::BTreeMap<_, _> = receipts
+        .iter()
+        .flat_map(|(_, candidates)| {
+            candidates
+                .iter()
+                .map(|r| (r.block_number.to::<u64>(), None))
+        })
+        .collect();
+    if let Some(f) = finalized {
+        blocks.insert(f.height(), None);
+    }
+    if let Some(saved) = &saved {
+        blocks.insert(saved.height, None);
+        if let Some(child) = saved.height.checked_add(1) {
+            blocks.insert(child, None);
+        }
+    }
+    blocks.retain(|height, _| {
+        *height <= branch.latest.height() && !branch.blocks.contains_key(height)
+    });
+    let walk = if let Some(highest) = blocks.keys().next_back() {
+        let head = branch
+            .blocks
+            .range(*highest..)
+            .next()
+            .map(|(_, block)| block)
+            .unwrap_or(&branch.latest);
+        l.rpc.fill_ancestors(head.clone(), &mut blocks).await
+    } else {
+        Ok(())
+    };
+    branch.blocks.extend(
+        blocks
+            .into_iter()
+            .filter_map(|(height, block)| block.map(|b| (height, b))),
+    );
+    let blocks = &branch.blocks;
+    let mut verified = None;
+    if let Some(f) = finalized
+        && let Some(parent) = blocks.get(&f.height())
+    {
+        if parent.hash != f.hash {
+            return Err(eyre::eyre!("latest and finalized branches disagree"));
+        }
+        if !branch.verified_finalized {
+            match audit_checkpoint(pool, l, f).await {
+                Ok(verified) => branch.verified_finalized = verified,
+                Err(e) => error = Some(e),
+            }
+        }
+        if branch.verified_finalized {
+            verified = Some(f);
+        }
+    }
+    // The child's parent hash also proves the link when the checkpoint body is unavailable.
+    let checkpoint_hash = verified.map(|f| f.hash).or_else(|| {
+        let saved = saved.as_ref()?;
+        let hash = blocks.get(&saved.height).map(|b| b.hash).or_else(|| {
+            blocks
+                .get(&saved.height.checked_add(1)?)
+                .map(|b| b.parent_hash)
+        });
+        (hash == Some(saved.hash)).then_some(saved.hash)
+    });
+    let Some(checkpoint) = checkpoint_hash else {
+        tracing::warn!(chain=l.chain,sender=%l.address,head=%latest_hash,event="receipt.unverified_branch");
+        walk?;
+        return error.map_or(Ok(()), Err);
+    };
+    'requests: for (id, candidates) in receipts {
+        // Withdraw orphans first. At most one candidate may be on this branch.
+        let mut inclusion: Option<(&rpc::Receipt, &rpc::Block)> = None;
+        for receipt in &candidates {
+            let Some(block) = blocks.get(&receipt.block_number.to::<u64>()) else {
                 continue;
             };
-            if usize::try_from(r.transaction_index.to::<u64>())
-                .ok()
-                .and_then(|i| block.transactions.get(i))
-                != Some(&r.transaction_hash)
-            {
-                store::dispute(
+            if block.hash != receipt.block_hash {
+                store::assess(
                     pool,
+                    l,
                     id,
-                    json!({"block":block.hash,"receipt":r}),
-                    "block_membership_conflict",
+                    receipt,
+                    block,
+                    store::BranchEvidence::Latest {
+                        checkpoint,
+                        head: latest_hash,
+                    },
                 )
                 .await?;
-                continue;
+            } else if let Some((other, _)) = inclusion {
+                store::dispute(pool, id,
+                        json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
+                        "block_membership_conflict").await?;
+                continue 'requests;
+            } else {
+                inclusion = Some((receipt, block));
             }
-            let proof = match verified.filter(|f| f.height() >= r.block_number.to()) {
-                Some(f) => store::BranchEvidence::Finalized(f.hash),
-                None => store::BranchEvidence::Latest {
-                    checkpoint,
-                    head: latest_hash,
-                },
-            };
-            store::assess(pool, l, id, r, block, proof).await?;
         }
-        walk?;
-        finalized?;
+        let Some((r, block)) = inclusion else {
+            continue;
+        };
+        if usize::try_from(r.transaction_index.to::<u64>())
+            .ok()
+            .and_then(|i| block.transactions.get(i))
+            != Some(&r.transaction_hash)
+        {
+            store::dispute(
+                pool,
+                id,
+                json!({"block":block.hash,"receipt":r}),
+                "block_membership_conflict",
+            )
+            .await?;
+            continue;
+        }
+        let proof = match verified.filter(|f| f.height() >= r.block_number.to()) {
+            Some(f) => store::BranchEvidence::Finalized(f.hash),
+            None => store::BranchEvidence::Latest {
+                checkpoint,
+                head: latest_hash,
+            },
+        };
+        store::assess(pool, l, id, r, block, proof).await?;
     }
-    if let Some(e) = error {
-        return Err(e);
-    }
-    Ok(())
+    walk?;
+    error.map_or(Ok(()), Err)
 }
 /// Run both observation passes once, including the audit of previously published finals.
 pub async fn observe_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {

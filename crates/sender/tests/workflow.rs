@@ -28,7 +28,14 @@ fn block_id(chain: u64, height: u64, branch: u64) -> primitives::B256 {
     )
 }
 #[derive(Clone)]
+struct ReceiptGate {
+    hash: Value,
+    entered: sync::Arc<tokio::sync::Notify>,
+    release: sync::Arc<tokio::sync::Notify>,
+}
+#[derive(Clone)]
 struct Node {
+    receipt_gate: Option<ReceiptGate>,
     estimate: u64,
     pinned_nonce_offset: u64,
     returned_receipt: Option<Value>,
@@ -58,6 +65,7 @@ impl Node {
     fn new(chain: u64) -> Self {
         Self {
             estimate: 21_000,
+            receipt_gate: None,
             pinned_nonce_offset: 0,
             returned_receipt: None,
             ancestor_reads: 0,
@@ -208,6 +216,14 @@ async fn rpc(
     extract::State(node): extract::State<Shared>,
     axum::Json(req): axum::Json<Value>,
 ) -> (http::StatusCode, axum::Json<Value>) {
+    let gate = node.lock().expect("fixture lock").receipt_gate.clone();
+    if let Some(gate) = gate
+        && req["method"] == "eth_getTransactionReceipt"
+        && req["params"][0] == gate.hash
+    {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     let mut node = node.lock().expect("fixture lock should be healthy");
     if (req["method"] == "eth_getTransactionReceipt" && node.receipt_unavailable)
         || (req["method"] == "eth_getBalance" && node.balance_unavailable)
@@ -313,6 +329,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221212102_pin_finalized_blocks.sql"),
         include_str!("../../../db/migrations/20261221212341_track_lane_backlog.sql"),
         include_str!("../../../db/migrations/20261221213618_share_finalized_history.sql"),
+        include_str!("../../../db/migrations/20261221213846_index_receipt_polling.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -1038,6 +1055,71 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
             .windows(2)
             .all(|pair| pair[0] == pair[1])
     );
+    f.close().await
+}
+
+#[tokio::test]
+async fn ready_receipt_finalizes_while_second_lookup_is_stalled() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = submit_and_send(&f, "ready").await?;
+    let second = submit_and_send(&f, "stalled").await?;
+    let gate = ReceiptGate {
+        hash: get(&f.app, &second).await?["attempt_hashes"][0].clone(),
+        entered: Default::default(),
+        release: Default::default(),
+    };
+    {
+        let mut node = f.node.lock().expect("fixture");
+        node.mine();
+        node.finalized = node.height;
+        node.receipt_gate = Some(gate.clone());
+    }
+    let mut listener = sqlx::postgres::PgListener::connect_with(&f.pool).await?;
+    listener.listen(&f.schema).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION tell_final() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_notify(TG_TABLE_SCHEMA,NEW.id::text); RETURN NULL; END $$;
+        CREATE TRIGGER tell_final AFTER UPDATE OF stage ON intents FOR EACH ROW
+        WHEN (NEW.idem_key='ready' AND NEW.stage='final') EXECUTE FUNCTION tell_final()",
+    )
+    .execute(&f.pool)
+    .await?;
+    let lane = f.lane.clone();
+    let pool = f.pool.clone();
+    let mut pass = tokio::spawn(async move { worker::observe_once(&pool, &lane).await });
+    gate.entered.notified().await;
+    tokio::select! {
+        result = &mut pass => { result??; eyre::bail!("observer finished before stalled receipt was released"); }
+        result = listener.recv() => { result?; }
+    }
+    assert_eq!(get(&f.app, &first).await?["stage"], "final");
+    assert_eq!(get(&f.app, &second).await?["stage"], "tracking");
+    gate.release.notify_one();
+    pass.await??;
+    assert_eq!(get(&f.app, &second).await?["stage"], "final");
+    drop(listener);
+    f.close().await
+}
+
+#[tokio::test]
+async fn receipt_observation_finishes_across_page_boundaries() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let body = intent("slow", address(KEY_A)?);
+    for i in 0..65 {
+        post(&f.app, &format!("page-{i}"), body.clone()).await?;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut node = f.node.lock().expect("fixture");
+        assert_eq!(node.sends.len(), 65);
+        node.mine();
+        node.finalized = node.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let finals: i64 = sqlx::query_scalar("SELECT count(*) FROM intents WHERE stage='final'")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(finals, 65);
     f.close().await
 }
 

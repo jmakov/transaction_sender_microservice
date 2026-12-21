@@ -85,9 +85,12 @@ fixture_sql "INSERT INTO sender_lanes(chain,sender) VALUES ('fixture','new')"
 [[ $(fixture_sql "SELECT count(*) FROM sender_lanes WHERE chain='fixture' AND frozen") == 3 ]]
 [[ $(fixture_sql "SELECT frozen FROM sender_lanes WHERE chain='healthy'") == f ]]
 [[ $(fixture_sql "SELECT stage FROM intents WHERE idem_key='fixture'") == disputed ]]
+rollback_to 20261221213618
 if output=$(migrate rollback 2>&1); then
   echo 'chain quarantine rollback unexpectedly succeeded' >&2
   exit 1
 fi
 [[ $output == *'rollback would discard chain quarantine'* ]]
+migrate migrate
+migrate status --exit-code
 cargo +stable nextest run --workspace --lib --test cli --test workflow
