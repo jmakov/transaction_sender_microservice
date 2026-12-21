@@ -1920,28 +1920,31 @@ async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre::Result<()> {
-    let f = LaneFixture::new(4).await?;
-    let path = submit_and_send(&f, "second-in-block").await?;
-    let sent = get(&f.app, &path).await?;
-    {
-        let mut n = f.node.lock().expect("fixture");
-        n.mined
-            .push((2, address(KEY_B)?, 0, primitives::B256::repeat_byte(21)));
-        n.mine();
-        n.finalized = n.height;
-        let mut r = n.execute(
-            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
-        )?;
-        assert_eq!(r["transactionIndex"], "0x1");
-        assert_eq!(r["cumulativeGasUsed"], "0xa410");
-        r["cumulativeGasUsed"] = json!("0xa411");
-        n.returned_receipt = Some(r);
+    for cumulative in ["0xa411", "0xa40f"] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "second-in-block").await?;
+        let sent = get(&f.app, &path).await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mined
+                .push((2, address(KEY_B)?, 0, primitives::B256::repeat_byte(21)));
+            n.mine();
+            n.finalized = n.height;
+            let mut r = n.execute(
+                &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+            )?;
+            assert_eq!(r["transactionIndex"], "0x1");
+            assert_eq!(r["cumulativeGasUsed"], "0xa410");
+            r["cumulativeGasUsed"] = json!(cumulative);
+            n.returned_receipt = Some(r);
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["reason"], "receipt_gas_conflict");
+        f.close().await?;
     }
-    worker::observe_once(&f.pool, &f.lane).await?;
-    let view = get(&f.app, &path).await?;
-    assert_eq!(view["stage"], "disputed");
-    assert_eq!(view["reason"], "receipt_gas_conflict");
-    f.close().await
+    Ok(())
 }
 
 #[tokio::test]

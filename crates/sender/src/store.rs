@@ -307,6 +307,8 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 serde_json::from_value(proof["block_gas_used"].clone())?;
             let gas_limit: Option<primitives::U64> =
                 serde_json::from_value(proof["block_gas_limit"].clone())?;
+            let transaction_count: Option<u64> =
+                serde_json::from_value(proof["block_transaction_count"].clone())?;
             let intent = serde_json::from_value(row.try_get("body")?)?;
             if !receipt.matches_intent(&intent, *tx.tx_hash()) || !receipt.matches_envelope(&tx) {
                 dispute(
@@ -326,7 +328,8 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 .await?;
             } else if gas_used
                 .zip(gas_limit)
-                .is_some_and(|(used, limit)| !receipt.fits_block_gas(used, limit))
+                .zip(transaction_count)
+                .is_some_and(|((used, limit), count)| !receipt.fits_block_gas(used, limit, count))
             {
                 dispute(
                     pool,
@@ -336,7 +339,10 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 )
                 .await?;
             } else if row.try_get::<String, _>("canonicality")? == "canonical"
-                && (base.is_none() || gas_used.is_none() || gas_limit.is_none())
+                && (base.is_none()
+                    || gas_used.is_none()
+                    || gas_limit.is_none()
+                    || transaction_count.is_none())
             {
                 let reason = if base.is_none() {
                     "rechecking_block_fee"
@@ -546,8 +552,9 @@ pub async fn assess(
         dispute(pool, id, json!({"invalid_receipt":r}), "receipt_mismatch").await?;
         return Ok(());
     }
+    let transaction_count = u64::try_from(block.transactions.len())?;
     if !r.matches_envelope(&signed)
-        || (canonical && !r.fits_block_gas(block.gas_used, block.gas_limit))
+        || (canonical && !r.fits_block_gas(block.gas_used, block.gas_limit, transaction_count))
     {
         tx.rollback().await?;
         dispute(pool, id, json!({"invalid_receipt":r, "block_gas_used":block.gas_used,"block_gas_limit":block.gas_limit}), "receipt_gas_conflict").await?;
@@ -619,7 +626,7 @@ pub async fn assess(
     }
     // A branch can leave, return, then leave again. Each actual projection change gets a history entry.
     sqlx::query("INSERT INTO observations(request_id,evidence) VALUES($1,$2)")
-        .bind(id).bind(json!({"block_hash":r.block_hash,"base_fee_per_gas":canonical.then_some(block.base_fee_per_gas),"block_gas_used":canonical.then_some(block.gas_used),"block_gas_limit":canonical.then_some(block.gas_limit),"canonicality":canon,"finality":milestone,"anchor":anchor}))
+        .bind(id).bind(json!({"block_hash":r.block_hash,"base_fee_per_gas":canonical.then_some(block.base_fee_per_gas),"block_gas_used":canonical.then_some(block.gas_used),"block_gas_limit":canonical.then_some(block.gas_limit),"block_transaction_count":canonical.then_some(transaction_count),"canonicality":canon,"finality":milestone,"anchor":anchor}))
         .execute(&mut *tx).await?;
     sqlx::query("UPDATE intents SET stage=$2,canonicality=$3,finality=$4,receipt=$5,reason=NULL,revision=revision+1 WHERE id=$1")
         .bind(id).bind(next).bind(canon).bind(milestone).bind(receipt).execute(&mut *tx).await?;

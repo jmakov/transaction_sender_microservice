@@ -282,8 +282,18 @@ impl Receipt {
             && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas()
     }
 
-    pub fn fits_block_gas(&self, used: primitives::U64, limit: primitives::U64) -> bool {
-        self.cumulative_gas_used <= used && used <= limit
+    pub fn fits_block_gas(
+        &self,
+        used: primitives::U64,
+        limit: primitives::U64,
+        transaction_count: u64,
+    ) -> bool {
+        let index = self.transaction_index.to::<u64>();
+        self.cumulative_gas_used <= used
+            && used <= limit
+            && transaction_count.checked_sub(1).is_some_and(|last| {
+                index < last || (index == last && self.cumulative_gas_used == used)
+            })
     }
 
     pub fn matches_block_fee(&self, tx: &consensus::TxEnvelope, base: primitives::U128) -> bool {
