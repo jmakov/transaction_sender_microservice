@@ -117,14 +117,10 @@ async fn checkpoint(
         return Ok(None);
     }
     let Some(nonce) = nonce else { return Ok(None) };
-    if let Some(start) = row.try_get::<Option<String>, _>("start_nonce")? {
-        let lower = match &previous {
-            // Older checkpoints did not verify ownership when the independent audit advanced.
-            Some(old) if old.get("balance_wei").is_some() => {
-                serde_json::from_value(old["nonce"].clone())?
-            }
-            _ => start.parse::<u64>()?,
-        };
+    let start = row.try_get::<Option<String>, _>("start_nonce")?;
+    let verified = row.try_get::<Option<String>, _>("verified_owner_nonce")?;
+    if let Some(lower) = verified.as_ref().or(start.as_ref()) {
+        let lower = lower.parse::<u64>()?;
         if !owned_interval(&mut tx, l, lower, nonce).await? {
             freeze_unexplained(&mut tx, l, lower, nonce, &reported).await?;
             tx.commit().await?;
@@ -135,11 +131,12 @@ async fn checkpoint(
     if balance.is_none() {
         return Ok(None);
     }
-    if previous.as_ref() != Some(&reported) {
-        sqlx::query("UPDATE sender_lanes SET checkpoint=$3 WHERE chain=$1 AND sender=$2")
+    if previous.as_ref() != Some(&reported) || (start.is_some() && verified.is_none()) {
+        sqlx::query("UPDATE sender_lanes SET checkpoint=$3,verified_owner_nonce=$4::text::numeric WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string())
             .bind(l.address.to_string())
             .bind(&reported)
+            .bind(start.map(|_| nonce.to_string()))
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -273,18 +270,16 @@ async fn funds(
     {
         return Ok(None);
     }
-    let start = row
-        .try_get::<Option<String>, _>("start_nonce")?
-        .map(|s| s.parse::<u64>())
-        .transpose()?
-        .unwrap_or(nonce);
-    if !owned_interval(&mut tx, l, start, pending).await? {
-        freeze_unexplained(&mut tx, l, start, pending, &checkpoint).await?;
+    // The checkpoint already proved ownership below the finalized nonce.
+    if !owned_interval(&mut tx, l, nonce, pending).await? {
+        freeze_unexplained(&mut tx, l, nonce, pending, &checkpoint).await?;
         tx.commit().await?;
         return Ok(None);
     }
-    sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2 AND start_nonce IS NULL")
-        .bind(l.chain.to_string()).bind(l.address.to_string()).bind(start.to_string()).execute(&mut *tx).await?;
+    if row.try_get::<Option<String>, _>("start_nonce")?.is_none() {
+        sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric,verified_owner_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2")
+            .bind(l.chain.to_string()).bind(l.address.to_string()).bind(nonce.to_string()).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(Some(store::Funds {
         finalized_nonce: nonce,

@@ -347,6 +347,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221212341_track_lane_backlog.sql"),
         include_str!("../../../db/migrations/20261221213618_share_finalized_history.sql"),
         include_str!("../../../db/migrations/20261221213846_index_receipt_polling.sql"),
+        include_str!("../../../db/migrations/20261221221658_bound_nonce_reconciliation.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -1713,6 +1714,56 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &path).await?["stage"], "final");
     Ok(path)
+}
+
+#[tokio::test]
+async fn consumed_nonce_with_missing_receipt_keeps_native_hold() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").balance_wei = 500_000;
+    let first = submit_and_send(&f, "first").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+        n.hide_receipts = true;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let second = submit_and_send(&f, "second").await?;
+    assert_eq!(
+        get(&f.app, &first).await?["reason"],
+        "finalized_nonce_consumed"
+    );
+    let waiting = get(&f.app, &second).await?;
+    assert_eq!(waiting["reason"], "waiting_for_native_funds");
+    assert_eq!(waiting["broadcast_calls"], 0);
+    f.node.lock().expect("fixture").hide_receipts = false;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &first).await?["stage"], "final");
+    let sent = get(&f.app, &second).await?;
+    assert_eq!(sent["nonce"], "1");
+    assert_eq!(sent["broadcast_calls"], 1);
+    f.close().await
+}
+
+#[tokio::test]
+async fn upgraded_lane_proves_older_nonce_ownership_before_using_checkpoint() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_finalize(&f).await?;
+    sqlx::query("UPDATE sender_lanes SET verified_owner_nonce=NULL")
+        .execute(&f.pool)
+        .await?;
+    sqlx::query("UPDATE intents SET calls=0,owned=false WHERE idem_key='first-final'")
+        .execute(&f.pool)
+        .await?;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let disputed = get(&f.app, &path).await?;
+    assert_eq!(disputed["lane_frozen"], true);
+    assert_eq!(
+        get(&f.app, &submit_and_send(&f, "after-gap").await?).await?["broadcast_calls"],
+        0
+    );
+    f.close().await
 }
 
 #[tokio::test]

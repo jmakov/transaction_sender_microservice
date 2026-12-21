@@ -14,7 +14,7 @@ pub struct Funds {
     pub checkpoint: serde_json::Value,
 }
 pub async fn lock_lane(tx: &mut Tx<'_>, l: &config::Lane) -> eyre::Result<sqlx::postgres::PgRow> {
-    Ok(sqlx::query("SELECT start_nonce::text,checkpoint,frozen FROM sender_lanes WHERE chain=$1 AND sender=$2 FOR UPDATE")
+    Ok(sqlx::query("SELECT start_nonce::text,verified_owner_nonce::text,checkpoint,frozen FROM sender_lanes WHERE chain=$1 AND sender=$2 FOR UPDATE")
         .bind(l.chain.to_string()).bind(l.address.to_string()).fetch_one(&mut **tx).await?)
 }
 
@@ -148,13 +148,18 @@ pub async fn sign(
         return Ok(None);
     }
     let hold = hold.ok_or_eyre("checked hold unavailable")?;
-    let row=sqlx::query("SELECT coalesce(sum(native_hold) FILTER (WHERE stage<>'final' OR nonce >= $3::text::numeric),0)::text AS spent,
+    let row=sqlx::query("WITH open_slots AS (
+        SELECT nonce,calls,native_hold FROM intents WHERE chain=$1 AND sender=$2 AND owned AND nonce >= $3::text::numeric
+    ), holds AS (
+        SELECT * FROM open_slots UNION ALL
+        SELECT nonce,calls,native_hold FROM intents WHERE chain=$1 AND sender=$2 AND owned AND stage<>'final' AND nonce < $3::text::numeric
+    )
+        SELECT coalesce(sum(native_hold),0)::text AS spent,
         (min(nonce) FILTER (WHERE calls=0))::text AS first_unsent,
         coalesce((SELECT min(candidate)::text FROM
-            (SELECT $3::text::numeric AS candidate UNION ALL SELECT nonce+1 FROM intents
-              WHERE chain=$1 AND sender=$2 AND owned AND nonce >= $3::text::numeric) candidates
-            WHERE NOT EXISTS (SELECT FROM intents i WHERE i.chain=$1 AND i.sender=$2 AND i.owned AND i.nonce=candidate)), $3) AS next
-        FROM intents WHERE chain=$1 AND sender=$2 AND owned")
+            (SELECT $3::text::numeric AS candidate UNION ALL SELECT nonce+1 FROM open_slots) candidates
+            WHERE NOT EXISTS (SELECT FROM open_slots i WHERE i.nonce=candidate)), $3) AS next
+        FROM holds")
         .bind(l.chain.to_string()).bind(l.address.to_string()).bind(f.finalized_nonce.to_string()).fetch_one(&mut *tx).await?;
     let used = row
         .try_get::<String, _>("spent")?
