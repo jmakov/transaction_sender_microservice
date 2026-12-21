@@ -29,6 +29,10 @@ fn block_id(chain: u64, height: u64, branch: u64) -> primitives::B256 {
 }
 #[derive(Clone)]
 struct Node {
+    estimate: u64,
+    pinned_nonce_offset: u64,
+    returned_receipt: Option<Value>,
+    gas_limit: u64,
     balance_wei: u64,
     chain: u64,
     height: u64,
@@ -46,6 +50,10 @@ struct Node {
 impl Node {
     fn new(chain: u64) -> Self {
         Self {
+            estimate: 21_000,
+            pinned_nonce_offset: 0,
+            returned_receipt: None,
+            gas_limit: 2_000_000,
             balance_wei: 1_000_000_000_000_000_000,
             chain,
             height: 1,
@@ -74,7 +82,7 @@ impl Node {
     }
     fn block(&self, n: u64) -> Value {
         json!({"number":format!("{n:#x}"),"hash":self.hash(n),
-        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":"0x5",
+        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":"0x5","gasLimit":format!("{:#x}",self.gas_limit),
         "transactions":self.mined.iter().filter(|(h,..)|*h==n).map(|t|t.3).collect::<Vec<_>>()})
     }
     fn mine(&mut self) {
@@ -125,9 +133,12 @@ impl Node {
                         next += 1;
                     }
                 }
+                if !pending {
+                    next += self.pinned_nonce_offset;
+                }
                 json!(format!("{next:#x}"))
             }
-            Some("eth_estimateGas") => json!("0x5208"),
+            Some("eth_estimateGas") => json!(format!("{:#x}", self.estimate)),
             Some("eth_maxPriorityFeePerGas") => json!("0x2"),
             Some("eth_sendRawTransaction") => {
                 let raw: primitives::Bytes = serde_json::from_value(p[0].clone())?;
@@ -142,6 +153,9 @@ impl Node {
                 json!(hash)
             }
             Some("eth_getTransactionReceipt") => {
+                if let Some(r) = &self.returned_receipt {
+                    return Ok(r.clone());
+                }
                 let hash: primitives::B256 = serde_json::from_value(p[0].clone())?;
                 if self.hide_receipts {
                     return Ok(Value::Null);
@@ -833,4 +847,271 @@ async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
         .execute(&admin)
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn same_final_hash_requires_the_same_nonce() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &id).await?["stage"], "final");
+    f.node.lock().expect("fixture").pinned_nonce_offset = 1;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let s = get(&f.app, &id).await?;
+    let nonce: String = sqlx::query_scalar("SELECT checkpoint->>'nonce' FROM sender_lanes")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(nonce, "1");
+    assert_eq!(s["stage"], "disputed");
+    assert_eq!(s["lane_frozen"], true);
+    f.close().await
+}
+
+#[tokio::test]
+async fn provider_metadata_is_retained_without_disputing_execution() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let before = get(&f.app, &id).await?;
+    assert_eq!(before["stage"], "included");
+    let mut r = before["receipt"].clone();
+    r["providerDiagnostic"] = json!("different node label");
+    f.node.lock().expect("fixture").returned_receipt = Some(r);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let s = get(&f.app, &id).await?;
+    assert_eq!(s["stage"], "included");
+    assert_eq!(s["lane_frozen"], false);
+    assert_eq!(s["receipt"], before["receipt"]);
+    let sources: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT evidence->'source'->>'providerDiagnostic') FROM observations",
+    )
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(sources, 2);
+    // Material disagreement for this same block still freezes the lane.
+    f.node
+        .lock()
+        .expect("fixture")
+        .returned_receipt
+        .as_mut()
+        .expect("fixture receipt")["status"] = json!("0x0");
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let conflict = get(&f.app, &id).await?;
+    assert_eq!(conflict["reason"], "conflicting_receipt");
+    assert_eq!(conflict["lane_frozen"], true);
+    f.close().await
+}
+
+#[tokio::test]
+async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    f.node.lock().expect("fixture").mine();
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let before = get(&f.app, &id).await?;
+    assert_eq!(before["stage"], "included");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        let mut stale = before["receipt"].clone();
+        stale["providerDiagnostic"] = json!("private-fixture-extension");
+        n.returned_receipt = Some(stale);
+        n.mined.clear();
+        n.branched_at = n.height;
+        n.branch += 1;
+        n.height += 2;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    f.node
+        .lock()
+        .expect("fixture")
+        .returned_receipt
+        .as_mut()
+        .expect("fixture receipt")["providerDiagnostic"] = json!("stale backend");
+    for _ in 0..2 {
+        worker::send_once(&f.pool, &f.lane).await?;
+        f.node.lock().expect("fixture").height += 2;
+    }
+    let s = get(&f.app, &id).await?;
+
+    assert_eq!(s["canonicality"], "orphaned");
+    assert_eq!(s["active_sends"], true);
+    assert_eq!(s["broadcast_calls"], 3);
+    f.node.lock().expect("fixture").returned_receipt = None;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &id).await?["broadcast_calls"], 4);
+    assert!(
+        f.node
+            .lock()
+            .expect("fixture")
+            .sends
+            .windows(2)
+            .all(|pair| pair[0] == pair[1])
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let signed = get(&f.app, &id).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        let tx = consensus::TxEnvelope::decode_2718(&mut n.sends[0].as_ref())?;
+        assert_eq!(tx.max_fee_per_gas(), 12);
+        n.mine();
+        n.finalized = n.height;
+        let mut r = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[signed["attempt_hashes"][0]]}),
+        )?;
+        r["effectiveGasPrice"] = json!("0xd");
+        n.returned_receipt = Some(r);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let s = get(&f.app, &id).await?;
+    assert_eq!(s["stage"], "disputed");
+    assert_eq!(s["reason"], "receipt_mismatch");
+    assert_eq!(s["receipt"], Value::Null);
+    assert_eq!(s["lane_frozen"], true);
+    f.close().await
+}
+
+#[tokio::test]
+async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").estimate = 1_800_000;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let s = get(&f.app, &id).await?;
+    {
+        let n = f.node.lock().expect("fixture");
+        assert_eq!(n.block(n.height)["gasLimit"], "0x1e8480");
+        assert!(n.sends.is_empty());
+    }
+    assert_eq!(s["stage"], "refused");
+    assert_eq!(s["reason"], "gas_limit_exceeded");
+    assert_eq!(s["nonce"], Value::Null);
+    assert_eq!(s["broadcast_calls"], 0);
+
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.gas_limit = 20_000_000;
+        n.estimate = 14_000_000;
+    }
+    let body = intent("slow", address(KEY_A)?);
+    let above_profile = post(&f.app, "above-profile", body.clone()).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let refused = get(&f.app, &above_profile).await?;
+    assert_eq!(refused["reason"], "gas_limit_exceeded");
+    assert_eq!(refused["nonce"], Value::Null);
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.gas_limit = 2_000_000;
+        n.estimate = 1_666_666;
+    }
+    let at_limit = post(&f.app, "at-limit", body).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let accepted = get(&f.app, &at_limit).await?;
+    assert_eq!(accepted["nonce"], "0");
+    assert_eq!(accepted["broadcast_calls"], 1);
+    f.close().await
+}
+
+#[tokio::test]
+async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let before = get(&f.app, &id).await?;
+    let old: String = sqlx::query_scalar("SELECT checkpoint->>'hash' FROM sender_lanes")
+        .fetch_one(&f.pool)
+        .await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.branched_at = n.finalized;
+        n.branch += 1;
+        assert_ne!(old, n.hash(n.finalized).to_string());
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let s = get(&f.app, &id).await?;
+    assert_eq!(s["active_sends"], false);
+    assert_eq!(s["lane_frozen"], true);
+    assert_eq!(s["stage"], "tracking");
+    assert_eq!(
+        s["revision"].as_i64(),
+        before["revision"].as_i64().map(|n| n + 1)
+    );
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &id).await?["revision"], s["revision"]);
+    f.close().await
+}
+
+#[tokio::test]
+async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let body = intent("slow", address(KEY_A)?);
+    let bad = post(&f.app, "legacy", body.clone()).await?;
+    let good = post(&f.app, "valid", body).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let old = get(&f.app, &bad).await?;
+    assert_eq!(old["stage"], "final");
+    let id: uuid::Uuid = serde_json::from_value(old["id"].clone())?;
+    sqlx::query("UPDATE intents SET receipt=receipt || '{\"gasUsed\":\"0x6271\",\"cumulativeGasUsed\":\"0x6271\"}'::jsonb WHERE id=$1")
+        .bind(id).execute(&f.pool).await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let disputed = get(&app, &bad).await?;
+    assert_eq!(disputed["stage"], "disputed");
+    assert_eq!(disputed["reason"], "receipt_mismatch");
+    assert_eq!(disputed["finality"], "unconfirmed");
+    assert_eq!(disputed["lane_frozen"], true);
+    assert_eq!(get(&app, &good).await?["stage"], "final");
+    let reopened = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(
+        get(&reopened, &bad).await?["revision"],
+        disputed["revision"]
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "recover", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.height += 2;
+        n.gas_limit = 25_199;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    let pending = get(&f.app, &id).await?;
+    assert_eq!(pending["reason"], "waiting_for_gas_limit");
+    assert_eq!(pending["stage"], "tracking");
+    assert_eq!(pending["broadcast_calls"], 1);
+    f.node.lock().expect("fixture").gas_limit = 25_200;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &id).await?["broadcast_calls"], 2);
+    {
+        let n = f.node.lock().expect("fixture");
+        assert_eq!(n.sends.len(), 2);
+        assert_eq!(n.sends[0], n.sends[1]);
+    }
+    f.close().await
 }

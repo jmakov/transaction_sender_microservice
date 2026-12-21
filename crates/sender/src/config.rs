@@ -11,6 +11,8 @@ struct Profile {
     rpc_env: String,
     finality: Finality,
     retry_heads: u64,
+    #[serde(default = "default_transaction_gas_limit")]
+    transaction_gas_limit: u64,
     #[serde(default = "default_window")]
     send_window_ms: u32,
     #[serde(default = "default_calls")]
@@ -21,6 +23,9 @@ struct Profile {
 }
 fn default_window() -> u32 {
     90_000
+}
+fn default_transaction_gas_limit() -> u64 {
+    1 << 24
 }
 fn default_calls() -> i32 {
     4
@@ -50,6 +55,7 @@ pub struct Lane {
     pub(crate) ceiling: primitives::U256,
     pub(crate) surcharge: primitives::U256,
     pub(crate) retry_heads: u64,
+    pub(crate) transaction_gas_limit: u64,
     pub(crate) send_window_ms: u32,
     pub(crate) max_broadcast_calls: i32,
 }
@@ -69,6 +75,7 @@ pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Resu
         );
         eyre::ensure!(
             p.retry_heads > 0
+                && p.transaction_gas_limit > 0
                 && p.max_broadcast_calls > 0
                 && p.send_window_ms > 0
                 && !p.senders.is_empty(),
@@ -103,6 +110,7 @@ pub fn lanes(profiles: &str, env: impl Fn(&str) -> Option<String>) -> eyre::Resu
                 ceiling: a.fee_ceiling_wei,
                 surcharge,
                 retry_heads: p.retry_heads,
+                transaction_gas_limit: p.transaction_gas_limit,
                 send_window_ms: p.send_window_ms,
                 max_broadcast_calls: p.max_broadcast_calls,
             });

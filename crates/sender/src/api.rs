@@ -14,6 +14,7 @@ struct State {
 
 /// Create the HTTP routes. Register the configured lanes before serving requests.
 pub async fn router(pool: sqlx::PgPool, lanes: Vec<config::Lane>) -> eyre::Result<axum::Router> {
+    crate::store::verify_saved_receipts(&pool).await?;
     for lane in &lanes {
         sqlx::query("INSERT INTO sender_lanes(chain,sender) VALUES($1,$2) ON CONFLICT DO NOTHING")
             .bind(lane.chain.to_string())

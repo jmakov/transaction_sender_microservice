@@ -1,6 +1,6 @@
 //! Transaction boundaries for signing, dispatch ownership, expiry and receipt publication.
 use crate::{config, model, rpc};
-use alloy::primitives;
+use alloy::{consensus::Transaction, primitives};
 use eyre::OptionExt;
 use serde_json::json;
 use sqlx::Row;
@@ -22,14 +22,28 @@ pub(crate) struct CommittedAttempt(uuid::Uuid);
 pub async fn recover(
     pool: &sqlx::PgPool,
     id: uuid::Uuid,
+    gas_limit: u64,
 ) -> eyre::Result<Option<CommittedAttempt>> {
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
+    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT signed_bytes FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
     )
     .bind(id)
     .fetch_optional(pool)
-    .await?
-    .map(CommittedAttempt))
+    .await?;
+    let Some(bytes) = bytes else { return Ok(None) };
+    if rpc::signed_envelope(&bytes)?.gas_limit() > gas_limit {
+        sqlx::query(
+            "UPDATE intents SET reason='waiting_for_gas_limit',revision=revision+1
+            WHERE id=$1 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
+            AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
+            AND reason IS DISTINCT FROM 'waiting_for_gas_limit'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+        return Ok(None);
+    }
+    Ok(Some(CommittedAttempt(id)))
 }
 /// Acquires the lane before the request. RPC I/O occurs outside this critical section.
 pub async fn sign(
@@ -188,7 +202,6 @@ impl DispatchPermit<'_> {
             Ok(h) => {
                 dispute(
                     pool,
-                    l,
                     self.id,
                     json!({"unexpected_ack":h}),
                     "wrong_broadcast_hash",
@@ -226,18 +239,19 @@ async fn record(
 }
 pub async fn dispute(
     pool: &sqlx::PgPool,
-    l: &config::Lane,
     id: uuid::Uuid,
     evidence: serde_json::Value,
     reason: &str,
 ) -> eyre::Result<()> {
     let mut tx = pool.begin().await?;
-    lock_lane(&mut tx, l).await?;
-    sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
-        .bind(l.chain.to_string())
-        .bind(l.address.to_string())
-        .execute(&mut *tx)
-        .await?;
+    // Take the persisted owner's lane lock before its request lock.
+    sqlx::query(
+        "UPDATE sender_lanes l SET frozen=true FROM intents i
+        WHERE i.id=$1 AND (l.chain,l.sender)=(i.chain,i.sender)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE intents SET stage='disputed',canonicality='unknown',finality='unconfirmed',reason=$2,revision=revision+1 WHERE id=$1")
         .bind(id).bind(reason).execute(&mut *tx).await?;
     record(&mut tx, id, &evidence).await?;
@@ -245,18 +259,45 @@ pub async fn dispute(
     tracing::error!(%id,reason,event="lane.evidence_disputed");
     Ok(())
 }
+/// Check projections written by older senders before GET or the workers can consume them.
+pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
+    let mut after: Option<uuid::Uuid> = None;
+    loop {
+        let rows = sqlx::query(
+            "SELECT id,receipt,signed_bytes FROM intents
+            WHERE stage IN ('included','final') AND receipt IS NOT NULL
+            AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 64",
+        )
+        .bind(after)
+        .fetch_all(pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in rows {
+            let id = row.try_get("id")?;
+            let receipt: rpc::Receipt = serde_json::from_value(row.try_get("receipt")?)?;
+            if !receipt.matches_envelope(row.try_get("signed_bytes")?)? {
+                dispute(
+                    pool,
+                    id,
+                    json!({"invalid_receipt":receipt}),
+                    "receipt_mismatch",
+                )
+                .await?;
+            }
+            after = Some(id);
+        }
+    }
+}
+
 /// Persist receipt contents first. A material disagreement for the same inclusion remains disputed.
-pub async fn observe(
-    pool: &sqlx::PgPool,
-    l: &config::Lane,
-    id: uuid::Uuid,
-    r: &rpc::Receipt,
-) -> eyre::Result<bool> {
+pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> eyre::Result<bool> {
     let value = serde_json::to_value(r)?;
     let evidence = json!({"receipt":value,"source":r.source()?});
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT stage,receipt FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
+        "SELECT stage,receipt,signed_bytes FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -265,24 +306,35 @@ pub async fn observe(
     if stage == "disputed" {
         return Ok(false);
     }
-    let conflict: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM observations WHERE request_id=$1
-            AND evidence->'receipt'->>'blockHash'=$2 AND evidence->'source'<>$3)",
+    if !r.matches_envelope(row.try_get("signed_bytes")?)? {
+        tx.rollback().await?;
+        dispute(
+            pool,
+            id,
+            json!({"invalid_receipt":value,"source":evidence["source"]}),
+            "receipt_mismatch",
+        )
+        .await?;
+        return Ok(false);
+    }
+    let prior = sqlx::query(
+        "SELECT count(*) > 0 AS seen, coalesce(bool_or(evidence->'receipt' <> $3), false) AS conflict
+        FROM observations WHERE request_id=$1 AND evidence->'receipt'->>'blockHash'=$2",
     )
     .bind(id)
     .bind(r.block_hash.to_string())
-    .bind(&evidence["source"])
+    .bind(&value)
     .fetch_one(&mut *tx)
     .await?;
-    if conflict {
+    if prior.try_get::<bool, _>("conflict")? {
         tx.rollback().await?;
-        dispute(pool, l, id, evidence, "conflicting_receipt").await?;
+        dispute(pool, id, evidence, "conflicting_receipt").await?;
         return Ok(false);
     }
     let fresh = record(&mut tx, id, &evidence).await?;
     let current: Option<serde_json::Value> = row.try_get("receipt")?;
     // A withdrawn or previously superseded receipt needs new ancestry evidence to be reinstated.
-    if fresh && current.is_none() && stage != "final" {
+    if !prior.try_get::<bool, _>("seen")? && current.is_none() && stage != "final" {
         sqlx::query("UPDATE intents SET receipt=$2,stage='included',canonicality='unknown',finality='included',reason=NULL,revision=revision+1 WHERE id=$1")
             .bind(id).bind(value).execute(&mut *tx).await?;
     } else if fresh {
@@ -331,7 +383,6 @@ pub async fn assess(
         tx.rollback().await?;
         dispute(
             pool,
-            l,
             id,
             json!({"finalized_head":anchor,"account_nonce":finalized_nonce,"slot":slot}),
             "finalized_nonce_conflict",

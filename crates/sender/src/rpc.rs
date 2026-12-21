@@ -1,5 +1,7 @@
 //! A bounded JSON-RPC transport. Each permit corresponds to one raw send HTTP call.
-use alloy::primitives;
+use alloy::consensus::Transaction;
+use alloy::eips::eip2718::Decodable2718;
+use alloy::{consensus, primitives};
 use eyre::OptionExt;
 use serde_json::json;
 use std::time;
@@ -113,6 +115,7 @@ pub(crate) struct Block {
     pub parent_hash: primitives::B256,
     pub number: primitives::U64,
     pub base_fee_per_gas: primitives::U128,
+    pub gas_limit: primitives::U64,
     pub transactions: Vec<primitives::B256>,
 }
 impl Block {
@@ -162,7 +165,27 @@ pub(crate) struct Log {
     #[serde(flatten, skip_serializing)]
     extensions: serde_json::Map<String, serde_json::Value>,
 }
+pub(crate) fn signed_envelope(mut bytes: &[u8]) -> eyre::Result<consensus::TxEnvelope> {
+    let tx = consensus::TxEnvelope::decode_2718(&mut bytes)?;
+    eyre::ensure!(
+        bytes.is_empty() && tx.is_eip1559(),
+        "invalid stored type-2 envelope"
+    );
+    Ok(tx)
+}
 impl Receipt {
+    /// Check the receipt against the actual envelope kept before dispatch, including on restart.
+    pub fn matches_envelope(&self, bytes: &[u8]) -> eyre::Result<bool> {
+        let tx = signed_envelope(bytes)?;
+        Ok(tx.tx_hash() == &self.transaction_hash
+            && self.tx_type.is_none_or(|t| t.to::<u64>() == 2)
+            && self.contract_address.is_none()
+            && self.gas_used.to::<u64>() <= tx.gas_limit()
+            && !self.gas_used.is_zero()
+            && self.gas_used <= self.cumulative_gas_used
+            && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas())
+    }
+
     /// Keep provider extensions as private evidence. Expose typed receipt and log fields to clients.
     pub fn source(&self) -> eyre::Result<serde_json::Value> {
         let mut v = serde_json::to_value(self)?;

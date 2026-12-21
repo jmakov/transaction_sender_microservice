@@ -27,8 +27,10 @@ async fn checkpoint(
         let Some(ancestor) = l.rpc.ancestor(f.clone(), height).await? else {
             return Ok(None);
         };
+        let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
         contradiction = json!(ancestor.hash) != old["hash"]
-            || nonce < serde_json::from_value::<u64>(old["nonce"].clone())?;
+            || nonce < previous_nonce
+            || (f.height() == height && nonce != previous_nonce);
     }
     let mut tx = pool.begin().await?;
     let row = store::lock_lane(&mut tx, l).await?;
@@ -36,25 +38,36 @@ async fn checkpoint(
         return Ok(None);
     }
     if contradiction {
-        sqlx::query(
-            "INSERT INTO observations(request_id,evidence) SELECT id,jsonb_build_object(
-            'dispute','finalized_history_conflict','previous',$3::jsonb,'reported_hash',$4::text)
-            FROM intents WHERE chain=$1 AND sender=$2 AND stage='final'",
+        let frozen: bool = row.try_get("frozen")?;
+        let affected = sqlx::query(
+            "WITH affected AS (
+                UPDATE intents SET revision=revision+1,
+                    stage=CASE WHEN stage='final' THEN 'disputed' ELSE stage END,
+                    reason=CASE WHEN stage='final' THEN 'finalized_history_conflict' ELSE reason END,
+                    canonicality=CASE WHEN stage='final' THEN 'unknown' ELSE canonicality END,
+                    finality=CASE WHEN stage='final' THEN 'unconfirmed' ELSE finality END
+                WHERE chain=$1 AND sender=$2 AND (stage='final' OR (owned AND NOT $6))
+                RETURNING id)
+             INSERT INTO observations(request_id,evidence) SELECT id,jsonb_build_object(
+            'dispute','finalized_history_conflict','previous',$3::jsonb,'reported_hash',$4::text,'reported_nonce',$5::text)
+            FROM affected",
         )
         .bind(l.chain.to_string())
         .bind(l.address.to_string())
         .bind(&previous)
         .bind(f.hash.to_string())
+        .bind(nonce.to_string())
+        .bind(frozen)
         .execute(&mut *tx)
-        .await?;
+        .await?.rows_affected();
+        if frozen && affected == 0 {
+            return Ok(None);
+        }
         sqlx::query("UPDATE sender_lanes SET frozen=true WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string())
             .bind(l.address.to_string())
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE intents SET stage='disputed',reason='finalized_history_conflict',canonicality='unknown',
-            finality='unconfirmed',revision=revision+1 WHERE chain=$1 AND sender=$2 AND stage='final'")
-            .bind(l.chain.to_string()).bind(l.address.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
         tracing::error!(chain=l.chain,sender=%l.address,event="lane.finalized_history_conflict");
         return Ok(None);
@@ -199,6 +212,7 @@ async fn process_intent(
         }
         None => Ok(None),
     };
+    let gas_limit = lane.transaction_gas_limit.min(latest.gas_limit.to());
     let permit = if row.try_get::<String, _>("stage")? == "accepted" {
         let params =
             json!([{"from":intent.sender,"to":intent.to,"value":intent.value,"data":intent.data}]);
@@ -209,17 +223,13 @@ async fn process_intent(
         {
             Ok(gas) => gas.to(),
             Err(rpc::Error::Refused(3)) => {
-                sqlx::query(
-                    "UPDATE intents SET stage='refused', reason='preflight_revert',
-                    revision=revision+1 WHERE id=$1 AND stage='accepted'",
-                )
-                .bind(id)
-                .execute(pool)
-                .await?;
-                return Ok(());
+                return refuse_preflight(pool, id, "preflight_revert").await;
             }
             Err(error) => return Err(error.into()),
         };
+        if model::Quote::padded_gas(gas) > u128::from(gas_limit) {
+            return refuse_preflight(pool, id, "gas_limit_exceeded").await;
+        }
         let tip = lane
             .rpc
             .call::<primitives::U128>("eth_maxPriorityFeePerGas", json!([]))
@@ -232,14 +242,35 @@ async fn process_intent(
         if row.try_get::<i32, _>("calls")? > 0
             && let Some(receipt) = fetch_receipt(lane, hash).await?
         {
-            validate(pool, lane, id, &intent, hash, &receipt).await?;
-            return Ok(());
+            if !validate(pool, id, &intent, hash, &receipt).await? {
+                return Ok(());
+            }
+            // A stale receipt can survive a reorg in the RPC cache. Only positive
+            // ancestry evidence allows a retry while the provider still returns it.
+            let block = lane
+                .rpc
+                .ancestor(latest.clone(), receipt.block_number.to())
+                .await?;
+            if block.is_none_or(|b| b.hash == receipt.block_hash) {
+                return Ok(());
+            }
         }
-        claim(store::recover(pool, id).await?).await?
+        claim(store::recover(pool, id, gas_limit).await?).await?
     };
     if let Some(permit) = permit {
         permit.send(pool).await?;
     }
+    Ok(())
+}
+async fn refuse_preflight(pool: &sqlx::PgPool, id: uuid::Uuid, reason: &str) -> eyre::Result<()> {
+    sqlx::query(
+        "UPDATE intents SET stage='refused', reason=$2, revision=revision+1
+        WHERE id=$1 AND stage='accepted'",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 async fn fetch_receipt(
@@ -252,7 +283,6 @@ async fn fetch_receipt(
 }
 async fn validate(
     pool: &sqlx::PgPool,
-    l: &config::Lane,
     id: uuid::Uuid,
     i: &model::Intent,
     hash: primitives::B256,
@@ -277,7 +307,6 @@ async fn validate(
     {
         store::dispute(
             pool,
-            l,
             id,
             json!({"invalid_receipt":r,"source":r.source()?}),
             "receipt_mismatch",
@@ -285,18 +314,20 @@ async fn validate(
         .await?;
         return Ok(false);
     }
-    store::observe(pool, l, id, r).await
+    store::observe(pool, id, r).await
 }
-/// Recheck published finals even when receipt RPCs stall or return no evidence.
+/// Audit checkpoints used by outstanding owners and published finals independently of receipts.
 async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
-    let published: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM intents WHERE chain=$1 AND sender=$2 AND stage='final')",
+    let audit_required: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM sender_lanes l JOIN intents i USING(chain,sender)
+        WHERE chain=$1 AND sender=$2 AND l.checkpoint IS NOT NULL
+          AND (i.stage='final' OR (i.owned AND NOT l.frozen)))",
     )
     .bind(l.chain.to_string())
     .bind(l.address.to_string())
     .fetch_one(pool)
     .await?;
-    if published {
+    if audit_required {
         eyre::ensure!(l.rpc.chain().await? == l.chain, "configured chain mismatch");
         let f = l.rpc.block("finalized").await?;
         let nonce = l.rpc.pinned_nonce(l.address, f.at()).await?;
@@ -324,7 +355,7 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 .transpose()?;
             let current = fetch_receipt(l, hash).await?;
             if let Some(r) = &current
-                && !validate(pool, l, id, &intent, hash, r).await?
+                && !validate(pool, id, &intent, hash, r).await?
             {
                 return Ok((id, None, None));
             }
@@ -378,7 +409,6 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
             {
                 store::dispute(
                     pool,
-                    l,
                     id,
                     json!({"block":block.hash,"receipt":r}),
                     "block_membership_conflict",

@@ -75,8 +75,11 @@ pub struct Quote {
     pub tip: u128,
 }
 impl Quote {
+    pub fn padded_gas(estimate: u64) -> u128 {
+        (u128::from(estimate) * 6).div_ceil(5)
+    }
     pub fn new(estimate: u64, base: u128, tip: u128) -> eyre::Result<Self> {
-        let gas = u64::try_from((u128::from(estimate) * 6).div_ceil(5))?;
+        let gas = u64::try_from(Self::padded_gas(estimate))?;
         let fee = base
             .checked_mul(2)
             .and_then(|b| b.checked_add(tip))
