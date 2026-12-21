@@ -310,6 +310,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
     for migration in [
         include_str!("../../../db/migrations/20261221154952_create_sender.sql"),
         include_str!("../../../db/migrations/20261221210246_track_lane_revision.sql"),
+        include_str!("../../../db/migrations/20261221212102_pin_finalized_blocks.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -1521,20 +1522,53 @@ async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::R
 
 #[tokio::test]
 async fn conflicting_finalized_header_disputes_during_nonce_outage() -> eyre::Result<()> {
-    let f = LaneFixture::new(4).await?;
-    let path = submit_and_finalize(&f).await?;
-    {
-        let mut n = f.node.lock().expect("fixture");
-        n.branch = 1;
-        n.branched_at = n.finalized;
-        n.nonce_unavailable = true;
+    for advance_checkpoint in [false, true] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_finalize(&f).await?;
+        let original = get(&f.app, &path).await?;
+        if advance_checkpoint {
+            {
+                let mut n = f.node.lock().expect("fixture");
+                n.mine();
+                n.finalized = 3;
+            }
+            worker::observe_once(&f.pool, &f.lane).await?;
+            for stale in [0, 2] {
+                // Height 0 has no retained proof; height 2 matches the published final.
+                f.node.lock().expect("fixture").finalized = stale;
+                worker::observe_once(&f.pool, &f.lane).await?;
+                assert_eq!(get(&f.app, &path).await?, original);
+                let height: String =
+                    sqlx::query_scalar("SELECT checkpoint->>'height' FROM sender_lanes")
+                        .fetch_one(&f.pool)
+                        .await?;
+                assert_eq!(height, "3");
+            }
+        }
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.branch = 1;
+            n.branched_at = n.finalized;
+            n.nonce_unavailable = true;
+        }
+        assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["reason"], "finalized_history_conflict");
+        assert_eq!(view["lane_frozen"], true);
+        let dispute = view["history"]
+            .as_array()
+            .expect("history")
+            .last()
+            .expect("conflict evidence");
+        assert_eq!(dispute["previous"]["height"], 2);
+        assert_eq!(
+            dispute["previous"]["hash"],
+            original["receipt"]["blockHash"]
+        );
+        f.close().await?;
     }
-    assert!(worker::observe_once(&f.pool, &f.lane).await.is_err());
-    let view = get(&f.app, &path).await?;
-    assert_eq!(view["stage"], "disputed");
-    assert_eq!(view["reason"], "finalized_history_conflict");
-    assert_eq!(view["lane_frozen"], true);
-    f.close().await
+    Ok(())
 }
 
 #[tokio::test]

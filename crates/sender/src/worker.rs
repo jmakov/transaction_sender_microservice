@@ -31,28 +31,47 @@ async fn checkpoint(
 ) -> eyre::Result<Option<serde_json::Value>> {
     let previous = saved_checkpoint(pool, l).await?;
     let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
-    let mut contradiction = false;
+    let mut conflict = None;
+    let mut behind = false;
     if let Some(old) = &previous {
         let height: u64 = serde_json::from_value(old["height"].clone())?;
-        let Some(ancestor) = l.rpc.ancestor(f.clone(), height).await? else {
-            return Ok(None);
-        };
-        let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
-        contradiction = json!(ancestor.hash) != old["hash"]
-            || nonce.is_some_and(|n| n < previous_nonce)
-            || (f.height() == height
-                && (nonce.is_some_and(|n| n != previous_nonce)
-                    || (balance.is_some()
-                        && old
-                            .get("balance_wei")
-                            .is_some_and(|v| v != &reported["balance_wei"]))));
+        if let Some(ancestor) = l.rpc.ancestor(f.clone(), height).await? {
+            let previous_nonce = serde_json::from_value::<u64>(old["nonce"].clone())?;
+            if json!(ancestor.hash) != old["hash"]
+                || nonce.is_some_and(|n| n < previous_nonce)
+                || (f.height() == height
+                    && (nonce.is_some_and(|n| n != previous_nonce)
+                        || (balance.is_some()
+                            && old
+                                .get("balance_wei")
+                                .is_some_and(|v| v != &reported["balance_wei"]))))
+            {
+                conflict = Some(old.clone());
+            }
+        } else {
+            behind = true;
+        }
     }
     let mut tx = pool.begin().await?;
     let row = store::lock_lane(&mut tx, l).await?;
     if row.try_get::<Option<serde_json::Value>, _>("checkpoint")? != previous {
         return Ok(None);
     }
-    if contradiction {
+    if behind {
+        let hash: Option<String> = sqlx::query_scalar(
+            "SELECT hash FROM finalized_blocks WHERE chain=$1 AND sender=$2
+             AND height=$3::text::numeric AND hash<>$4 ORDER BY hash LIMIT 1",
+        )
+        .bind(l.chain.to_string())
+        .bind(l.address.to_string())
+        .bind(f.height().to_string())
+        .bind(f.hash.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(hash) = hash else { return Ok(None) };
+        conflict = Some(json!({"height":f.height(),"hash":hash}));
+    }
+    if let Some(conflict) = conflict {
         let frozen: bool = row.try_get("frozen")?;
         let affected = sqlx::query(
             "WITH owners AS (
@@ -75,7 +94,7 @@ async fn checkpoint(
         )
         .bind(l.chain.to_string())
         .bind(l.address.to_string())
-        .bind(&previous)
+        .bind(conflict)
         .bind(&reported)
         .bind(frozen)
         .execute(&mut *tx)

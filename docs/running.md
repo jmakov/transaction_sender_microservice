@@ -10,6 +10,8 @@ With an existing disposable PostgreSQL database on loopback whose name ends with
 
 ## Start the HTTP service
 
+The local stack uses PostgreSQL 17. Run the dbmate migrations before startup. Historical finalized block hashes are retained by lane and height. Once populated, the finalized-block migration rejects rollback to preserve that evidence.
+
 Use two local test EVM nodes supporting type-2 transactions, finalized headers, `eth_maxPriorityFeePerGas`, hash-pinned account queries (EIP-1898) and historical block retrieval. Fund the dedicated test accounts before starting. Configure the private keys in the named environment variables and set `ACCOUNT` below to the derived 0x-prefixed address. The same address can own an independent nonce lane on each chain. Additional entries in either `senders` array enable more accounts.
 
 ```sh
