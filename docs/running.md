@@ -2,7 +2,7 @@
 
 ## Exercise both networks locally
 
-Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It applies and rolls back the migration on an empty PostgreSQL database, reapplies it, verifies that a populated rollback is refused, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
+Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It exercises the migrations on empty PostgreSQL, upgrades a previously frozen lane, verifies that rolling back preserves its public revision, checks the guard against deleting request history, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
 
 With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo +stable nextest run --workspace --all-targets`. Each integration test creates its own schema. Run `cargo +nightly test --doc --workspace` separately to check the single-use dispatch permit.
 
@@ -50,6 +50,8 @@ A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET tha
 | `final` | Verified finalized ancestry and block membership. Receipt status `0x1` means EVM success, `0x0` means revert. The solver verifies business effects. |
 | `expired_before_broadcast` or `refused` | No dispatch claim committed. The request keeps its ID. A never-dispatched nonce can be reassigned. |
 | `disputed` or `lane_frozen: true` | Contradictory evidence or unexplained nonce ownership requires reconciliation. Inspect retained evidence. Other lanes continue. |
+
+`revision` increases on persisted request changes and lane freeze transitions. Polling clients can compare it with the previous GET. `lane_revision` identifies the shared lane change. The send deadline is time-based and can elapse between revisions.
 
 ## Implemented boundaries
 

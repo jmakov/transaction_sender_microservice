@@ -169,7 +169,7 @@ async fn status(
         'reason',CASE WHEN stage='tracking' AND nonce<(l.checkpoint->>'nonce')::numeric THEN 'finalized_nonce_consumed'
             WHEN stage='tracking' AND calls=call_limit THEN 'attempt_budget_exhausted'
             WHEN stage='tracking' AND cutoff_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint THEN 'send_deadline_elapsed' ELSE reason END,
-        'revision',revision,'nonce',nonce::text,'attempt_hashes',CASE WHEN hash IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(hash) END,
+        'revision',i.revision+l.lane_revision,'lane_revision',l.lane_revision,'nonce',nonce::text,'attempt_hashes',CASE WHEN hash IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(hash) END,
         'broadcast_calls',calls,'broadcast_call_limit',call_limit,'send_deadline_ms',cutoff_ms,'active_sends',stage IN ('accepted','signed','tracking') AND calls<call_limit AND NOT l.frozen
              AND (nonce IS NULL OR nonce >= (l.checkpoint->>'nonce')::numeric)
              AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint,

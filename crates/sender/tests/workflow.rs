@@ -302,6 +302,20 @@ async fn open(url: &str, schema: &str) -> eyre::Result<sqlx::PgPool> {
         .await?)
 }
 
+/// Apply the same dbmate up sections used by the local supervisor.
+async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
+    for migration in [
+        include_str!("../../../db/migrations/20261221154952_create_sender.sql"),
+        include_str!("../../../db/migrations/20261221210246_track_lane_revision.sql"),
+    ] {
+        let (up, _) = migration
+            .split_once("-- migrate:down")
+            .ok_or_eyre("invalid migration")?;
+        sqlx::raw_sql(up).execute(pool).await?;
+    }
+    Ok(())
+}
+
 /// One isolated account, database schema and loopback node for targeted interleavings.
 struct LaneFixture {
     pool: sqlx::PgPool,
@@ -321,10 +335,7 @@ impl LaneFixture {
             .await?;
         admin.close().await;
         let pool = open(&url, &schema).await?;
-        let (up, _) = include_str!("../../../db/migrations/20261221154952_create_sender.sql")
-            .split_once("-- migrate:down")
-            .ok_or_eyre("invalid migration")?;
-        sqlx::raw_sql(up).execute(&pool).await?;
+        migrate(&pool).await?;
         let (node, rpc, server) = serve(31337).await?;
         let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
             "retry_heads":2,"max_broadcast_calls":max_calls,
@@ -493,11 +504,7 @@ async fn durable_two_network_workflow() -> eyre::Result<()> {
         .execute(&admin)
         .await?;
     let pool = open(&url, &schema).await?;
-    let migration = include_str!("../../../db/migrations/20261221154952_create_sender.sql");
-    let (up, _) = migration
-        .split_once("-- migrate:down")
-        .ok_or_eyre("invalid migration")?;
-    sqlx::raw_sql(up).execute(&pool).await?;
+    migrate(&pool).await?;
     let (slow, slow_url, slow_task) = serve(31337).await?;
     let (fast, fast_url, fast_task) = serve(31338).await?;
     let a = address(KEY_A)?;
@@ -765,10 +772,7 @@ async fn kill_and_restart_after_ambiguous_dispatch() -> eyre::Result<()> {
         .execute(&admin)
         .await?;
     let pool = open(&url, &schema).await?;
-    let (up, _) = include_str!("../../../db/migrations/20261221154952_create_sender.sql")
-        .split_once("-- migrate:down")
-        .ok_or_eyre("migration")?;
-    sqlx::raw_sql(up).execute(&pool).await?;
+    migrate(&pool).await?;
     let mut db = reqwest::Url::parse(&url)?;
     db.query_pairs_mut()
         .append_pair("options", &format!("-c search_path={schema}"));
@@ -1374,6 +1378,34 @@ async fn submit_and_finalize(f: &LaneFixture) -> eyre::Result<String> {
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &path).await?["stage"], "final");
     Ok(path)
+}
+
+#[tokio::test]
+async fn sibling_freeze_advances_the_polling_revision_once() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = submit_and_send(&f, "first").await?;
+    let sibling = post(&f.app, "waiting", intent("slow", address(KEY_A)?)).await?;
+    let before = get(&f.app, &sibling).await?;
+    let sent = get(&f.app, &first).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        let mut receipt = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        receipt["status"] = json!("0x2");
+        n.returned_receipt = Some(receipt);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let after = get(&f.app, &sibling).await?;
+    assert_eq!(before["active_sends"], true);
+    assert_eq!(after["active_sends"], false);
+    assert_eq!(after["lane_frozen"], true);
+    assert!(after["revision"].as_i64().unwrap() > before["revision"].as_i64().unwrap());
+    assert_eq!(after["lane_revision"], 1);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &sibling).await?["revision"], after["revision"]);
+    f.close().await
 }
 
 #[tokio::test]

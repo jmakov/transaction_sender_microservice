@@ -16,7 +16,7 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 ## Design
 
-Startup requires a configured worker lane for each chain and sender with outstanding work or published finals. Before serving stored receipts, the sender rechecks the signed envelope and event log ordering.
+Startup requires a configured worker lane for each chain and sender with outstanding work or published finals. Before serving stored receipts, the sender rechecks the signed envelope and event log ordering. A lane freeze advances the GET revision of every request on that lane.
 
 PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. The first committed dispatch claim opens the next nonce on that lane. If an unsent reservation expires, the next eligible request reuses its nonce. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
 

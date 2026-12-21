@@ -60,7 +60,8 @@ async fn checkpoint(
                     SELECT FROM observations o WHERE o.request_id=i.id AND o.evidence->>'finality'='finalized'
                 ) AS published_final FROM intents i WHERE chain=$1 AND sender=$2 AND owned
             ), affected AS (
-                UPDATE intents i SET revision=revision+1,
+                -- A first freeze already advances every public revision through the lane.
+                UPDATE intents i SET revision=revision+CASE WHEN $5 THEN 1 ELSE 0 END,
                     stage=CASE WHEN published_final THEN 'disputed' ELSE stage END,
                     reason=CASE WHEN published_final THEN 'finalized_history_conflict' ELSE reason END,
                     canonicality=CASE WHEN published_final THEN 'unknown' ELSE canonicality END,
