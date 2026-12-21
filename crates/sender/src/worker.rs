@@ -31,7 +31,9 @@ async fn checkpoint(
     balance: Option<primitives::U256>,
 ) -> eyre::Result<Option<serde_json::Value>> {
     let chain = l.chain.to_string();
-    let reported = json!({"height":f.height(),"hash":f.hash,"nonce":nonce,"balance_wei":balance.map(|wei| wei.to_string())});
+    let mut reported = f.evidence();
+    reported["nonce"] = json!(nonce);
+    reported["balance_wei"] = json!(balance.map(|wei| wei.to_string()));
     let (mut tx, row, previous) = loop {
         let previous = saved_checkpoint(pool, l).await?;
         let highest = store::highest_pin(pool, &chain).await?;
@@ -43,25 +45,36 @@ async fn checkpoint(
             }
         }
         let walk = l.rpc.fill_ancestors(f.clone(), &mut heights).await;
+        // Check the older block outside the chain lock. The current head was summarized once.
+        let mut fork = None;
+        for anchor in highest.iter().chain(&previous) {
+            let height = serde_json::from_value::<u64>(anchor["height"].clone())?;
+            let Some(Some(block)) = heights.get(&height) else {
+                continue;
+            };
+            if json!(block.hash) != anchor["hash"] {
+                fork = Some((anchor.clone(), reported.clone()));
+            } else if let Some(saved) = anchor.get("block") {
+                let observed = if height == f.height() {
+                    &reported
+                } else {
+                    &block.evidence()
+                };
+                if saved != &observed["block"] {
+                    fork = Some((anchor.clone(), observed.clone()));
+                }
+            }
+        }
         let mut tx = pool.begin().await?;
         if !store::lock_finality(&mut tx, &chain).await? {
             return Ok(None);
         }
         let pin = store::pinned_hash(&mut tx, &chain, f.height()).await?;
-        let mut fork = pin
-            .as_ref()
-            .filter(|hash| **hash != f.hash.to_string())
-            .map(|hash| json!({"height":f.height(),"hash":hash}));
-        for anchor in highest.iter().chain(&previous) {
-            let height: u64 = serde_json::from_value(anchor["height"].clone())?;
-            if let Some(Some(block)) = heights.get(&height)
-                && json!(block.hash) != anchor["hash"]
-            {
-                fork = Some(anchor.clone());
-            }
+        if let Some(hash) = pin.as_ref().filter(|hash| **hash != f.hash.to_string()) {
+            fork = Some((json!({"height":f.height(),"hash":hash}), reported.clone()));
         }
-        if let Some(anchor) = fork {
-            store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &reported).await?;
+        if let Some((anchor, conflict)) = fork {
+            store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &conflict).await?;
             tx.commit().await?;
             return Ok(None);
         }
@@ -240,6 +253,36 @@ async fn audit_checkpoint(
     Ok(verified.is_some())
 }
 
+/// A provider giving incompatible contents for one finalized hash taints all its accounts.
+async fn consistent_anchor(
+    pool: &sqlx::PgPool,
+    lane: &config::Lane,
+    ancestor: &rpc::Block,
+    finalized: &rpc::Block,
+) -> eyre::Result<bool> {
+    if ancestor == finalized {
+        return Ok(true);
+    }
+    eyre::ensure!(
+        ancestor.hash == finalized.hash,
+        "latest and finalized branches disagree"
+    );
+    let chain = lane.chain.to_string();
+    let mut tx = pool.begin().await?;
+    if store::lock_finality(&mut tx, &chain).await? {
+        store::dispute_finalized_history(
+            &mut tx,
+            &chain,
+            None,
+            &ancestor.evidence(),
+            &finalized.evidence(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(false)
+}
+
 /// Reconcile the dedicated EOA with a hash-pinned finalized balance and nonce checkpoint.
 async fn funds(
     pool: &sqlx::PgPool,
@@ -248,9 +291,12 @@ async fn funds(
     previous_tip: Option<&str>,
 ) -> eyre::Result<Option<store::Funds>> {
     let f = l.rpc.block("finalized").await?;
-    let Some(path) = l.rpc.verified_send_path(l.chain, latest, &f).await? else {
+    let Some(proof) = l.rpc.send_path(l.chain, latest, &f).await? else {
         return Ok(None);
     };
+    if !consistent_anchor(pool, l, &proof.ancestor, &f).await? {
+        return Ok(None);
+    }
     let (nonce, balance, pending, mined) = tokio::try_join!(
         l.rpc.pinned_nonce(l.address, f.at()),
         finalized_balance(l, &f),
@@ -288,7 +334,7 @@ async fn funds(
         if stored_tip.as_deref() != previous_tip {
             return Ok(None);
         }
-        retry_head = save_retry_path(&mut tx, l, retry_head, &path).await?;
+        retry_head = save_retry_path(&mut tx, l, retry_head, &proof.path).await?;
     }
     if row.try_get::<Option<String>, _>("start_nonce")?.is_none() {
         sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric,verified_owner_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2")
@@ -743,8 +789,8 @@ async fn assess_ready(
     if let Some(f) = finalized
         && let Some(parent) = blocks.get(&f.height())
     {
-        if parent.hash != f.hash {
-            return Err(eyre::eyre!("latest and finalized branches disagree"));
+        if !consistent_anchor(pool, l, parent, f).await? {
+            return Ok(());
         }
         if !branch.verified_finalized {
             match audit_checkpoint(pool, l, f).await {

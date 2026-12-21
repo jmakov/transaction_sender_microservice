@@ -38,6 +38,7 @@ struct ReceiptGate {
 }
 #[derive(Clone)]
 struct Node {
+    omit_finalized_transactions: bool,
     ambiguous_estimate: bool,
     receipt_gate: Option<ReceiptGate>,
     estimate: u64,
@@ -45,7 +46,7 @@ struct Node {
     returned_receipt: Option<Value>,
     ancestor_reads: usize,
     missing_parent: Option<u64>,
-    gas_limit: u64,
+    gas_limits: collections::BTreeMap<u64, u64>,
     block_fee_override: Option<(u64, u128)>,
     balance_wei: u64,
     chain: u64,
@@ -68,6 +69,7 @@ struct Node {
 impl Node {
     fn new(chain: u64) -> Self {
         Self {
+            omit_finalized_transactions: false,
             ambiguous_estimate: false,
             estimate: 21_000,
             receipt_gate: None,
@@ -75,7 +77,7 @@ impl Node {
             returned_receipt: None,
             ancestor_reads: 0,
             missing_parent: None,
-            gas_limit: 2_000_000,
+            gas_limits: Default::default(),
             block_fee_override: None,
             balance_wei: 1_000_000_000_000_000_000,
             chain,
@@ -108,14 +110,20 @@ impl Node {
         )
     }
     fn block(&self, n: u64) -> Value {
+        let gas_limit = self.gas_limits.get(&n).copied().unwrap_or(2_000_000);
         let base_fee = self
             .block_fee_override
             .filter(|(height, _)| *height == n)
             .map_or(5, |(_, fee)| fee);
         json!({"number":format!("{n:#x}"),"hash":self.hash(n),
-        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":format!("{base_fee:#x}"),"gasLimit":format!("{:#x}",self.gas_limit),
+        "parentHash":self.hash(n.saturating_sub(1)),"baseFeePerGas":format!("{base_fee:#x}"),"gasLimit":format!("{gas_limit:#x}"),
         "gasUsed":format!("{:#x}", self.mined.iter().filter(|(h,..)| *h == n).count() * 21_000),
         "transactions":self.mined.iter().filter(|(h,..)|*h==n).map(|t|t.3).collect::<Vec<_>>()})
+    }
+    // A changed gas limit belongs to a new block. Older finalized blocks must stay immutable.
+    fn advance_with_gas_limit(&mut self, gas: u64) {
+        self.height += 1;
+        assert!(self.gas_limits.insert(self.height, gas).is_none());
     }
     fn mine(&mut self) {
         self.height += 1;
@@ -143,11 +151,15 @@ impl Node {
         let p = &req["params"];
         Ok(match req["method"].as_str() {
             Some("eth_chainId") => json!(format!("{:#x}", self.chain)),
-            Some("eth_getBlockByNumber") => self.block(if p[0] == "finalized" {
-                self.finalized
-            } else {
-                self.height
-            }),
+            Some("eth_getBlockByNumber") if p[0] == "finalized" => {
+                let mut block = self.block(self.finalized);
+                if self.omit_finalized_transactions {
+                    block["transactions"] = json!([]);
+                    block["gasUsed"] = json!("0x0");
+                }
+                block
+            }
+            Some("eth_getBlockByNumber") => self.block(self.height),
             Some("eth_getBlockByHash") => {
                 self.ancestor_reads += 1;
                 self.lookup(&p[0])
@@ -1267,7 +1279,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
 
     {
         let mut n = f.node.lock().expect("fixture");
-        n.gas_limit = 20_000_000;
+        n.advance_with_gas_limit(20_000_000);
         n.estimate = 14_000_000;
     }
     let body = intent("slow", address(KEY_A)?);
@@ -1278,7 +1290,7 @@ async fn over_limit_gas_is_refused_before_nonce_allocation() -> eyre::Result<()>
     assert_eq!(refused["nonce"], Value::Null);
     {
         let mut n = f.node.lock().expect("fixture");
-        n.gas_limit = 2_000_000;
+        n.advance_with_gas_limit(2_000_000);
         n.estimate = 1_666_666;
     }
     let at_limit = post(&f.app, "at-limit", body).await?;
@@ -1444,15 +1456,18 @@ async fn lower_gas_limit_defers_replay_without_spending_another_call() -> eyre::
     worker::send_once(&f.pool, &f.lane).await?;
     {
         let mut n = f.node.lock().expect("fixture");
-        n.height += 2;
-        n.gas_limit = 25_199;
+        n.height += 1;
+        n.advance_with_gas_limit(25_199);
     }
     worker::send_once(&f.pool, &f.lane).await?;
     let pending = get(&f.app, &id).await?;
     assert_eq!(pending["reason"], "waiting_for_gas_limit");
     assert_eq!(pending["stage"], "tracking");
     assert_eq!(pending["broadcast_calls"], 1);
-    f.node.lock().expect("fixture").gas_limit = 25_200;
+    f.node
+        .lock()
+        .expect("fixture")
+        .advance_with_gas_limit(25_200);
     worker::send_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &id).await?["broadcast_calls"], 2);
     {
@@ -2296,7 +2311,7 @@ async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
         )?;
         assert_eq!(r["transactionIndex"], "0x0");
         assert_eq!(r["gasUsed"], "0x5208");
-        assert_eq!(n.gas_limit, 2_000_000);
+        assert_eq!(n.block(n.height)["gasLimit"], format!("{:#x}", 2_000_000));
         r["cumulativeGasUsed"] = json!(format!("{:#x}", 2_000_001));
         n.returned_receipt = Some(r);
     }
@@ -2525,6 +2540,110 @@ async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<(
         .fetch_one(&f.pool)
         .await?;
         assert!(saved);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_hash_different_transactions_prevents_finality_even_after_restart() -> eyre::Result<()>
+{
+    for restart in [false, true] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "conflict").await?;
+        f.node.lock().expect("fixture").mine();
+        if restart {
+            worker::observe_once(&f.pool, &f.lane).await?;
+            assert_eq!(get(&f.app, &path).await?["stage"], "included");
+        }
+        let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            assert_eq!(n.mined.len(), 1);
+            n.finalized = n.height;
+            if restart {
+                n.height += 1;
+                n.receipt_unavailable = true;
+            }
+            n.omit_finalized_transactions = true;
+        }
+
+        let result = worker::observe_once(&f.pool, &lane).await;
+        assert_eq!(result.is_err(), restart);
+        let v = get(&app, &path).await?;
+        assert_ne!(v["stage"], "final");
+        assert_eq!(v["lane_frozen"], true);
+        assert!(
+            v["history"]
+                .as_array()
+                .ok_or_eyre("history")?
+                .iter()
+                .any(|e| e["dispute"] == "finalized_history_conflict"
+                    && e["previous"]["hash"] == e["reported"]["hash"]
+                    && e["previous"]["block"]["transaction_count"] == 1
+                    && e["reported"]["block"]["transaction_count"] == 0)
+        );
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finalized_block_contents_survive_cached_send_path_and_idle_restart() -> eyre::Result<()> {
+    for restart in [false, true] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_finalize(&f).await?;
+        let second = submit_and_send(&f, "cache-warm").await?;
+        assert_eq!(get(&f.app, &second).await?["broadcast_calls"], 1);
+        f.node.lock().expect("fixture").omit_finalized_transactions = true;
+
+        if restart {
+            let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+            let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+            worker::observe_once(&f.pool, &lane).await?;
+            assert_eq!(get(&app, &path).await?["stage"], "disputed");
+        } else {
+            let next = submit_and_send(&f, "new-request").await?;
+            assert_eq!(get(&f.app, &next).await?["broadcast_calls"], 0);
+        }
+        let v = get(&f.app, &path).await?;
+        assert_eq!(v["stage"], "disputed");
+        assert_eq!(v["lane_frozen"], true);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_audit_checks_order_and_gas_even_when_count_and_nonce_match() -> eyre::Result<()> {
+    for change_gas in [false, true] {
+        let f = LaneFixture::new(4).await?;
+        let first = submit_and_send(&f, "a").await?;
+        let second = submit_and_send(&f, "b").await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mine();
+            n.finalized = n.height;
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        for path in [&first, &second] {
+            assert_eq!(get(&f.app, path).await?["stage"], "final");
+        }
+        {
+            let mut n = f.node.lock().expect("fixture");
+            assert_eq!(n.mined.len(), 2);
+            if change_gas {
+                let height = n.height;
+                assert!(n.gas_limits.insert(height, 2_000_001).is_none());
+            } else {
+                n.mined.reverse();
+            }
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        for path in [&first, &second] {
+            assert_eq!(get(&f.app, path).await?["stage"], "disputed");
+        }
         f.close().await?;
     }
     Ok(())

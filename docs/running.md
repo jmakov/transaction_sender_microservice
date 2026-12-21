@@ -71,6 +71,8 @@ While a lane is frozen, the observer continues checking other dispatched hashes 
 
 An RPC reply containing both `result` and `error` defers the operation. Retryable preflight errors leave the same ID eligible within its original deadline. A null receipt or transport outage permits checking previously saved evidence against the chain. An invalid RPC envelope skips promotion on that lookup. A non-null receipt that fails decoding yields `disputed` with `reason: malformed_receipt` and freezes the account. Reconcile the privately stored response with the signed transaction and prior observations before trusting the result.
 
+For `finalized_history_conflict` with equal hashes, compare `previous.block` and `reported.block` in history. An inconsistent parent, gas fields or transaction list can explain the freeze. The transaction digest covers the ordered, fixed-width transaction hashes. It detects changes in the provider's report. The service still relies on the configured provider for consensus evidence. Older checkpoints acquire these fields on the next verified update.
+
 ## Implemented boundaries
 
 Supplied `logIndex` values must strictly increase in receipt order. The sender checks ordering across partial observations, including after restart. Missing indices can be supplied later.

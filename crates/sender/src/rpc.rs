@@ -9,18 +9,19 @@ use std::{collections, sync, time};
 /// Hash at each height between a send pass's verified finalized and latest heads.
 pub(crate) type SendPath = collections::BTreeMap<u64, primitives::B256>;
 
-struct BranchProof {
+/// The caller checks the ancestor's contents against the independently reported finalized block.
+pub(crate) struct BranchProof {
     chain: u64,
-    latest: (u64, primitives::B256),
-    finalized: (u64, primitives::B256),
-    path: sync::Arc<SendPath>,
+    latest: Block,
+    pub ancestor: Block,
+    pub path: SendPath,
 }
 
 #[derive(Clone)]
 pub(crate) struct Client {
     http: reqwest::Client,
     url: reqwest::Url,
-    send_branch: sync::Arc<sync::Mutex<Option<BranchProof>>>,
+    send_branch: sync::Arc<sync::Mutex<Option<sync::Arc<BranchProof>>>>,
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -129,19 +130,20 @@ impl Client {
             .await?
             .to())
     }
-    /// Reuse only a successful proof between the exact two block identities.
-    pub async fn verified_send_path(
+    /// Reuse the witness from the latest branch, including its original transaction order.
+    pub async fn send_path(
         &self,
         chain: u64,
         latest: &Block,
         finalized: &Block,
-    ) -> eyre::Result<Option<sync::Arc<SendPath>>> {
-        let tip = (latest.height(), latest.hash);
+    ) -> eyre::Result<Option<sync::Arc<BranchProof>>> {
         let anchor = (finalized.height(), finalized.hash);
         if let Some(proof) = self.send_branch.lock().expect("proof cache lock").as_ref()
-            && (proof.chain, proof.latest, proof.finalized) == (chain, tip, anchor)
+            && proof.chain == chain
+            && proof.latest == *latest
+            && (proof.ancestor.height(), proof.ancestor.hash) == anchor
         {
-            return Ok(Some(proof.path.clone()));
+            return Ok(Some(proof.clone()));
         }
         let mut path = SendPath::new();
         let mut block = latest.clone();
@@ -153,14 +155,14 @@ impl Client {
             return Ok(None);
         }
         path.insert(block.height(), block.hash);
-        let path = sync::Arc::new(path);
-        *self.send_branch.lock().expect("proof cache lock") = Some(BranchProof {
+        let proof = sync::Arc::new(BranchProof {
             chain,
-            latest: tip,
-            finalized: anchor,
-            path: path.clone(),
+            latest: latest.clone(),
+            ancestor: block,
+            path,
         });
-        Ok(Some(path))
+        *self.send_branch.lock().expect("proof cache lock") = Some(proof.clone());
+        Ok(Some(proof))
     }
 
     /// Walk actual parent links to the requested height. A shorter head proves nothing.
@@ -210,7 +212,7 @@ impl Client {
         Ok(parent)
     }
 }
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Block {
     pub hash: primitives::B256,
@@ -222,6 +224,20 @@ pub(crate) struct Block {
     pub transactions: Vec<primitives::B256>,
 }
 impl Block {
+    /// Retain the checked fields across audits without copying a whole block into each lane.
+    /// Concatenating fixed-width hashes preserves both order and transaction boundaries.
+    pub fn evidence(&self) -> serde_json::Value {
+        let mut transactions = primitives::Keccak256::new();
+        for hash in &self.transactions {
+            transactions.update(hash);
+        }
+        json!({"height":self.height(), "hash":self.hash, "block":{
+            "parent_hash":self.parent_hash, "base_fee_per_gas":self.base_fee_per_gas,
+            "gas_limit":self.gas_limit, "gas_used":self.gas_used,
+            "transaction_count":self.transactions.len(), "transactions_digest":transactions.finalize()
+        }})
+    }
+
     pub fn height(&self) -> u64 {
         self.number.to()
     }
