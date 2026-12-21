@@ -40,26 +40,51 @@ pub async fn highest_pin<'a>(
     chain: &str,
 ) -> eyre::Result<Option<serde_json::Value>> {
     Ok(sqlx::query_scalar(
-        "SELECT jsonb_build_object('height',height,'hash',hash) FROM finalized_blocks
-        WHERE chain=$1 ORDER BY height DESC,hash LIMIT 1",
+        "SELECT jsonb_strip_nulls(jsonb_build_object('height',height,'hash',hash,'block',block))
+        FROM finalized_blocks WHERE chain=$1 ORDER BY height DESC,hash,block IS NULL LIMIT 1",
     )
     .bind(chain)
     .fetch_optional(db)
     .await?)
 }
 
-pub async fn pinned_hash(
+pub async fn pinned_block(
     tx: &mut Tx<'_>,
     chain: &str,
     height: u64,
-) -> eyre::Result<Option<String>> {
+) -> eyre::Result<Option<serde_json::Value>> {
     Ok(sqlx::query_scalar(
-        "SELECT hash FROM finalized_blocks WHERE chain=$1 AND height=$2::text::numeric LIMIT 1",
+        "SELECT jsonb_strip_nulls(jsonb_build_object('height',height,'hash',hash,'block',block))
+        FROM finalized_blocks WHERE chain=$1 AND height=$2::text::numeric ORDER BY block IS NULL LIMIT 1",
     )
     .bind(chain)
     .bind(height.to_string())
     .fetch_optional(&mut **tx)
     .await?)
+}
+
+pub fn conflicts(pin: &serde_json::Value, reported: &serde_json::Value) -> bool {
+    pin["hash"] != reported["hash"] || pin.get("block").is_some_and(|b| b != &reported["block"])
+}
+
+/// Called after comparing the chain's existing evidence under the finality lock.
+pub async fn pin_block(
+    tx: &mut Tx<'_>,
+    lane: &config::Lane,
+    reported: &serde_json::Value,
+) -> eyre::Result<()> {
+    sqlx::query(
+        "INSERT INTO finalized_blocks(chain,sender,height,hash,block)
+         VALUES ($1,$2,($3::jsonb->>'height')::numeric,$3->>'hash',$3->'block')
+         ON CONFLICT (chain,sender,height,hash) DO UPDATE SET block=excluded.block
+         WHERE finalized_blocks.block IS NULL",
+    )
+    .bind(lane.chain.to_string())
+    .bind(lane.address.to_string())
+    .bind(reported)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn dispute_finalized_history(
@@ -687,7 +712,10 @@ pub enum BranchEvidence {
         head: primitives::B256,
         checkpoint: primitives::B256,
     },
-    Finalized(primitives::B256),
+    Finalized {
+        checkpoint: primitives::B256,
+        block: serde_json::Value,
+    },
 }
 
 pub async fn assess(
@@ -700,17 +728,18 @@ pub async fn assess(
 ) -> eyre::Result<()> {
     let mut tx = pool.begin().await?;
     let chain = l.chain.to_string();
-    if matches!(proof, BranchEvidence::Finalized(_)) && !lock_finality(&mut tx, &chain).await? {
+    if matches!(proof, BranchEvidence::Finalized { .. }) && !lock_finality(&mut tx, &chain).await? {
         return Ok(());
     }
     let lane = lock_lane(&mut tx, l).await?;
     let Some(checkpoint) = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")? else {
         return Ok(());
     };
-    let (checkpoint_hash, anchor, finalized) = match proof {
-        BranchEvidence::Latest { head, checkpoint } => (checkpoint, head, false),
-        BranchEvidence::Finalized(hash) => (hash, hash, true),
+    let (checkpoint_hash, anchor, finalized_block) = match proof {
+        BranchEvidence::Latest { head, checkpoint } => (checkpoint, head, None),
+        BranchEvidence::Finalized { checkpoint, block } => (checkpoint, checkpoint, Some(block)),
     };
+    let finalized = finalized_block.is_some();
     if checkpoint["hash"] != json!(checkpoint_hash)
         || (finalized && lane.try_get::<bool, _>("frozen")?)
     {
@@ -776,20 +805,16 @@ pub async fn assess(
         .await?;
         return Ok(());
     }
-    if finalized
-        && let Some(hash) = pinned_hash(&mut tx, &chain, block.height()).await?
-        && hash != block.hash.to_string()
-    {
-        dispute_finalized_history(
-            &mut tx,
-            &chain,
-            None,
-            &json!({"height":block.height(),"hash":hash}),
-            &json!({"height":block.height(),"hash":block.hash}),
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
+    if let Some(reported) = finalized_block {
+        let pin = pinned_block(&mut tx, &chain, block.height()).await?;
+        if let Some(previous) = pin.as_ref().filter(|p| conflicts(p, &reported)) {
+            dispute_finalized_history(&mut tx, &chain, None, previous, &reported).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        if pin.is_none_or(|p| p.get("block").is_none()) {
+            pin_block(&mut tx, l, &reported).await?;
+        }
     }
     let current: Option<serde_json::Value> = row.try_get("receipt")?;
     let mut value = serde_json::to_value(r)?;
@@ -821,16 +846,6 @@ pub async fn assess(
         // A provisional orphan may return. Only retire this exact block after proving a
         // different block at its height on the verified finalized branch.
         let excluded = if finalized {
-            sqlx::query(
-                "INSERT INTO finalized_blocks(chain,sender,height,hash)
-                VALUES ($1,$2,$3::text::numeric,$4) ON CONFLICT DO NOTHING",
-            )
-            .bind(&chain)
-            .bind(l.address.to_string())
-            .bind(block.height().to_string())
-            .bind(block.hash.to_string())
-            .execute(&mut *tx)
-            .await?;
             record(
                 &mut tx,
                 id,

@@ -16,6 +16,8 @@ The local stack uses PostgreSQL 17. Run the dbmate migrations before startup. Hi
 
 Migration `20261221230354` records admission times for new requests. Earlier requests keep a null timestamp. Rollback refuses to remove recorded times. If reverting the binary, leave this additive migration installed.
 
+Migration `20261221230947` copies available checkpoint summaries into `finalized_blocks`. Conflicting summaries for the same hash across accounts quarantine that chain during the migration. Earlier pins with only a hash support hash comparisons. The sender records summaries as it verifies checkpoints, finalized inclusions and exclusions. A populated summary prevents schema rollback. Keep the additive column if reverting the binary.
+
 Use two local test EVM nodes supporting type-2 transactions, finalized headers, `eth_maxPriorityFeePerGas`, hash-pinned account queries (EIP-1898) and historical block retrieval. Fund the dedicated test accounts before starting. Configure the private keys in the named environment variables and set `ACCOUNT` below to the derived 0x-prefixed address. The same address can own an independent nonce lane on each chain. Additional entries in either `senders` array enable more accounts.
 
 ```sh
@@ -79,7 +81,7 @@ While a lane is frozen, the observer continues checking other dispatched hashes 
 
 An RPC reply containing both `result` and `error` defers the operation. Retryable preflight errors leave the same ID eligible within its original deadline. A null receipt or transport outage permits checking previously saved evidence against the chain. An invalid RPC envelope skips promotion on that lookup. A non-null receipt that fails decoding yields `disputed` with `reason: malformed_receipt` and freezes the account. Reconcile the privately stored response with the signed transaction and prior observations before trusting the result.
 
-For `finalized_history_conflict` with equal hashes, compare `previous.block` and `reported.block` in history. An inconsistent parent, gas fields or transaction list can explain the freeze. The transaction digest covers the ordered, fixed-width transaction hashes. It detects changes in the provider's report. The service still relies on the configured provider for consensus evidence. Older checkpoints acquire these fields on the next verified update.
+For `finalized_history_conflict` with equal hashes, compare `previous.block` and `reported.block` in history. An inconsistent parent, gas fields or transaction list can explain the freeze. The transaction digest covers the ordered, fixed-width transaction hashes. A report at an older pinned height is checked against the summary retained for that height, even after restart. The service still relies on the configured provider for consensus evidence.
 
 A provisional orphan can return. Once a verified finalized branch proves a different block at that height, history records `excluded_block_hash`, `canonical_block_hash` and the finalized `anchor`. Subsequent polls skip ancestry walks for that excluded block. The sender still checks stale replies for contradictions and follows the transaction hash for inclusion in another block.
 

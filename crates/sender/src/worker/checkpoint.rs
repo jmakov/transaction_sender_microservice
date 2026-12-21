@@ -41,33 +41,31 @@ async fn checkpoint(
             }
         }
         let walk = l.rpc.fill_ancestors(f.clone(), &mut heights).await;
-        // Check the older block outside the chain lock. The current head was summarized once.
+        // The lane and the chain often pin the same block. Summarize it once outside the lock.
         let mut fork = None;
-        for anchor in highest.iter().chain(&previous) {
-            let height = serde_json::from_value::<u64>(anchor["height"].clone())?;
-            let Some(Some(block)) = heights.get(&height) else {
-                continue;
+        for (height, block) in heights {
+            let Some(block) = block else { continue };
+            let observed = if height == f.height() {
+                &reported
+            } else {
+                &block.evidence()
             };
-            if json!(block.hash) != anchor["hash"] {
-                fork = Some((anchor.clone(), reported.clone()));
-            } else if let Some(saved) = anchor.get("block") {
-                let observed = if height == f.height() {
-                    &reported
-                } else {
-                    &block.evidence()
-                };
-                if saved != &observed["block"] {
-                    fork = Some((anchor.clone(), observed.clone()));
-                }
+            if let Some(pin) = highest
+                .iter()
+                .chain(&previous)
+                .find(|p| p["height"].as_u64() == Some(height) && store::conflicts(p, observed))
+            {
+                fork = Some((pin.clone(), observed.clone()));
+                break;
             }
         }
         let mut tx = pool.begin().await?;
         if !store::lock_finality(&mut tx, &chain).await? {
             return Ok(None);
         }
-        let pin = store::pinned_hash(&mut tx, &chain, f.height()).await?;
-        if let Some(hash) = pin.as_ref().filter(|hash| **hash != f.hash.to_string()) {
-            fork = Some((json!({"height":f.height(),"hash":hash}), reported.clone()));
+        let pin = store::pinned_block(&mut tx, &chain, f.height()).await?;
+        if let Some(previous) = pin.as_ref().filter(|p| store::conflicts(p, &reported)) {
+            fork = Some((previous.clone(), reported.clone()));
         }
         if let Some((anchor, conflict)) = fork {
             store::dispute_finalized_history(&mut tx, &chain, None, &anchor, &conflict).await?;
@@ -142,6 +140,7 @@ async fn checkpoint(
         return Ok(None);
     }
     if previous.as_ref() != Some(&reported) || (start.is_some() && verified.is_none()) {
+        store::pin_block(&mut tx, l, &reported).await?;
         sqlx::query("UPDATE sender_lanes SET checkpoint=$3,verified_owner_nonce=$4::text::numeric WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string())
             .bind(l.address.to_string())

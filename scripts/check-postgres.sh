@@ -107,6 +107,7 @@ migrate rollback
 [[ $(fixture_sql "SELECT calls,last_send_head FROM intents WHERE idem_key='retry'") == '1|5' ]]
 migrate migrate
 [[ $(fixture_sql "SELECT count(admitted_at) FROM intents") == 0 ]]
+rollback_to 20261221230354
 fixture_sql "INSERT INTO intents(id,idem_key,chain,sender,body,fee_ceiling,cutoff_ms,call_limit)
     VALUES ('00000000-0000-0000-0000-000000000003','timed','healthy','other','{}','0',0,1)"
 [[ $(fixture_sql "SELECT admitted_at IS NOT NULL FROM intents WHERE idem_key='timed'") == t ]]
@@ -116,5 +117,21 @@ if output=$(migrate rollback 2>&1); then
 fi
 [[ $output == *'rollback would destroy recorded admission times'* ]]
 [[ $(fixture_sql "SELECT admitted_at IS NOT NULL FROM intents WHERE idem_key='timed'") == t ]]
+fixture_sql "UPDATE sender_lanes SET checkpoint='{\"height\":9,\"hash\":\"newer\",\"block\":{\"transaction_count\":2}}'
+    WHERE chain='healthy';
+    INSERT INTO sender_lanes(chain,sender,checkpoint) VALUES
+    ('contents','a','{\"height\":5,\"hash\":\"same\",\"block\":{\"transaction_count\":2}}'),
+    ('contents','b','{\"height\":5,\"hash\":\"same\",\"block\":{\"transaction_count\":1}}')"
+migrate migrate
+[[ $(fixture_sql "SELECT block->>'transaction_count' FROM finalized_blocks WHERE chain='healthy'") == 2 ]]
+[[ $(fixture_sql "SELECT count(block) FROM finalized_blocks WHERE chain='fixture'") == 0 ]]
+[[ $(fixture_sql "SELECT count(*) FROM sender_lanes WHERE chain='contents' AND frozen") == 2 ]]
+[[ $(fixture_sql "SELECT frozen FROM sender_lanes WHERE chain='healthy'") == f ]]
+if output=$(migrate rollback 2>&1); then
+  echo 'finalized contents rollback unexpectedly succeeded' >&2
+  exit 1
+fi
+[[ $output == *'rollback would destroy finalized block contents'* ]]
+[[ $(fixture_sql "SELECT block->>'transaction_count' FROM finalized_blocks WHERE chain='healthy'") == 2 ]]
 migrate status --exit-code
 cargo +stable nextest run --workspace --lib --test cli --test openapi --test workflow

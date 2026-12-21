@@ -371,6 +371,7 @@ async fn migrate(pool: &sqlx::PgPool) -> eyre::Result<()> {
         include_str!("../../../db/migrations/20261221221658_bound_nonce_reconciliation.sql"),
         include_str!("../../../db/migrations/20261221221719_track_retry_branch.sql"),
         include_str!("../../../db/migrations/20261221230354_track_admission_time.sql"),
+        include_str!("../../../db/migrations/20261221230947_pin_block_contents.sql"),
     ] {
         let (up, _) = migration
             .split_once("-- migrate:down")
@@ -2991,6 +2992,43 @@ async fn finalized_block_contents_survive_cached_send_path_and_idle_restart() ->
         let v = get(&f.app, &path).await?;
         assert_eq!(v["stage"], "disputed");
         assert_eq!(v["lane_frozen"], true);
+        f.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn regressed_finalized_head_checks_the_original_block_after_restart() -> eyre::Result<()> {
+    for finalized_at_inclusion in [true, false] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "historical").await?;
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.mine();
+            if !finalized_at_inclusion {
+                n.height += 1;
+            }
+            n.finalized = n.height;
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        assert_eq!(get(&f.app, &path).await?["stage"], "final");
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.height = 5;
+            n.finalized = n.height;
+        }
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let lane = LaneFixture::configured_lane(&f.rpc_url, 4)?;
+        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+        f.node.lock().expect("fixture").finalized = 2;
+        worker::observe_once(&f.pool, &lane).await?;
+        assert_eq!(get(&app, &path).await?["stage"], "final");
+        f.node.lock().expect("fixture").omit_finalized_transactions = true;
+        worker::observe_once(&f.pool, &lane).await?;
+        let conflict = get(&app, &path).await?;
+        assert_eq!(conflict["stage"], "disputed");
+        assert_eq!(conflict["reason"], "finalized_history_conflict");
+        assert_eq!(conflict["lane_frozen"], true);
         f.close().await?;
     }
     Ok(())

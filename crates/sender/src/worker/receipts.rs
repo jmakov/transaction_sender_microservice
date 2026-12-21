@@ -162,6 +162,7 @@ async fn assess_observations(
                 finalized,
                 verified_finalized: false,
                 blocks: Default::default(),
+                summaries: Default::default(),
             });
         }
         if let Some(pinned) = &mut branch
@@ -212,6 +213,7 @@ struct ReceiptBranch {
     finalized: Option<rpc::Block>,
     verified_finalized: bool,
     blocks: collections::BTreeMap<u64, rpc::Block>,
+    summaries: collections::BTreeMap<u64, serde_json::Value>,
 }
 
 async fn assess_ready(
@@ -301,8 +303,17 @@ async fn assess_ready(
         walk?;
         return error.map_or(Ok(()), Err);
     };
-    let proof_at = |height| match verified.filter(|f| f.height() >= height) {
-        Some(f) => store::BranchEvidence::Finalized(f.hash),
+    // Hash the transaction list once even when many receipts land in the same block.
+    let mut proof_at = |block: &rpc::Block| match verified.filter(|f| f.height() >= block.height())
+    {
+        Some(f) => store::BranchEvidence::Finalized {
+            checkpoint: f.hash,
+            block: branch
+                .summaries
+                .entry(block.height())
+                .or_insert_with(|| block.evidence())
+                .clone(),
+        },
         None => store::BranchEvidence::Latest {
             checkpoint,
             head: latest_hash,
@@ -316,7 +327,7 @@ async fn assess_ready(
                 continue;
             };
             if block.hash != receipt.block_hash {
-                store::assess(pool, l, id, receipt, block, proof_at(block.height())).await?;
+                store::assess(pool, l, id, receipt, block, proof_at(block)).await?;
             } else if let Some((other, _)) = inclusion {
                 store::dispute(pool, id,
                         json!({"canonical_blocks":[other.block_hash, receipt.block_hash],"anchor":latest_hash}),
@@ -343,7 +354,7 @@ async fn assess_ready(
             .await?;
             continue;
         }
-        store::assess(pool, l, id, r, block, proof_at(block.height())).await?;
+        store::assess(pool, l, id, r, block, proof_at(block)).await?;
     }
     walk?;
     error.map_or(Ok(()), Err)
