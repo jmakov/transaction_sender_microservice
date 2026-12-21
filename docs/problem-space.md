@@ -100,7 +100,19 @@ One Rust process can run an Axum HTTP handler, bounded Tokio workers and a recei
 
 Preflight network calls happen outside the lock. In a short transaction, lock the sender cursor, verify eligibility and reservations, assign the lowest available nonce, sign locally, and store the bytes/hash with the slot and updated cursor. Preserve the request’s assignment history separately from current ownership. Signing or commit failure rolls back the allocation. An indeterminate commit requires a read by request ID. Once the predecessor’s first dispatch claim commits, the next nonce can be allocated while the first RPC is in flight. If the predecessor expires provably unsent, assign its released nonce first. [Dispatch and expiry ordering](design-considerations.md#expiry-after-nonce-allocation)
 
-Use typestate where the process controls the operation. A worker takes a `CommittedAttempt` to the dispatch-claim transaction. Recheck current owner and attempt under the lock. Only a confirmed claim yields a single-use `DispatchPermit` for one RPC call. Even identical-byte retries require a fresh claim. An `Included` handle can yield a final outcome after a verified finality observation, or return to tracking with evidence of a reorg. Decode and validate persisted rows and RPC observations at runtime. Pin compile-fail tests for signing/broadcast ordering and terminal-state misuse. Test database races and finality separately.
+### Where Rust enforces ordering
+
+| Transition | What still needs runtime evidence |
+|---|---|
+| [`ConfiguredLanes → RestoredLanes → Running`](../crates/sender/src/config/startup.rs) | Restore every required sender and validate saved receipt projections against the selected database before exposing routes or workers. |
+| [`AcceptedIntent → PreflightedIntent → CommittedAttempt`](../crates/sender/src/store/signing.rs) | Recheck the exact stored body, deadline, fee ceiling, native balance and nonce under lock. Recovery reconciles an existing signature separately. |
+| [`CommittedAttempt → DispatchPermit → send`](../crates/sender/src/store.rs) | One committed claim spends one slot. Even an identical-byte retry needs a new permit. A crash can consume the slot without dispatching. |
+| [`UnverifiedBranch → VerifiedBranch`](../crates/sender/src/worker/receipts/branch.rs) | Follow parent links. A link to the saved checkpoint supports provisional assessment. An audited finalized head also authorizes finality through its height. |
+| [`ObservedReceipt → Included → Finalized`](../crates/sender/src/worker/receipts/branch.rs) | Check height, hash and indexed transaction membership. Reject conflicting inclusions. Storage consumes one bound assessment and rechecks the signed envelope and current checkpoint under lock. |
+
+Each poll can reassess a retained observation. A competing block at the same height can show that the receipt was already orphaned on its first check. It may return until a finalized competing block excludes it. Missing ancestry cannot establish a reorg. When the finalized tag regresses, a different latest fork alone proves no finalized conflict. Contradictory contents for the saved hash do prove a conflict.
+
+Run `cargo +nightly test --doc --workspace` for the positive and compile-fail examples. The [internal test harness](../crates/sender/tests/ui/internal.rs) compiles against the same Rust modules as the workers, so it checks crate-internal access too. The [local workflow tests](../crates/sender/tests/workflow.rs) exercise database races and RPC contradictions separately.
 
 ## First acceptance scenarios
 

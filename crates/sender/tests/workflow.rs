@@ -2484,6 +2484,30 @@ async fn canonical_receipt_must_extend_durable_finality() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn saved_anchor_checks_block_contents_when_finalized_tag_regresses() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = submit_and_finalize(&f).await?;
+    let second = submit_and_send(&f, "second").await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        let saved_height = n.finalized;
+        n.mine();
+        n.finalized = 1;
+        // The latest ancestry repeats the saved hash with a different header.
+        n.gas_limits.insert(saved_height, 3_000_000);
+    }
+    f.lane.observe_once().await?;
+    let original = get(&f.app, &first).await?;
+    assert_eq!(original["stage"], "disputed");
+    assert_eq!(original["reason"], "finalized_history_conflict");
+    let provisional = get(&f.app, &second).await?;
+    assert_eq!(provisional["lane_frozen"], true);
+    assert_eq!(provisional["canonicality"], "unknown");
+    assert!(provisional["receipt"].is_object());
+    f.close().await
+}
+
+#[tokio::test]
 async fn retained_reinclusion_is_reassessed_after_rpc_recovers() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let path = submit_and_send(&f, "move").await?;

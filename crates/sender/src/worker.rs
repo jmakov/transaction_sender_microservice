@@ -7,6 +7,7 @@ mod receipts;
 mod submission;
 
 pub use crate::store::DispatchPermit;
+pub(crate) use receipts::{ObservedReceipt, branch};
 pub(crate) use submission::{ReconciledAttempt, SendPass};
 
 impl config::RestoredLane {

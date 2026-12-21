@@ -215,11 +215,28 @@ async fn freeze_unexplained(
     Ok(())
 }
 
+/// Only a pinned block whose account checks committed can authorize final receipts.
+#[derive(Clone, Copy)]
+pub(super) struct AuditedCheckpoint {
+    height: u64,
+    hash: primitives::B256,
+}
+
+impl AuditedCheckpoint {
+    pub(super) fn height(self) -> u64 {
+        self.height
+    }
+
+    pub(super) fn hash(self) -> primitives::B256 {
+        self.hash
+    }
+}
+
 pub(super) async fn audit_checkpoint(
     pool: &sqlx::PgPool,
     lane: &config::Lane,
     block: &rpc::Block,
-) -> eyre::Result<bool> {
+) -> eyre::Result<Option<AuditedCheckpoint>> {
     let (nonce, balance) = tokio::join!(
         lane.rpc.pinned_nonce(lane.address, block.at()),
         lane.rpc.balance(lane.address, block)
@@ -235,7 +252,10 @@ pub(super) async fn audit_checkpoint(
     let verified = checkpoint(pool, lane, block, nonce_value, balance_value).await?;
     nonce?;
     balance?;
-    Ok(verified.is_some())
+    Ok(verified.map(|_| AuditedCheckpoint {
+        height: block.height(),
+        hash: block.hash,
+    }))
 }
 
 /// Audit checkpoints used by outstanding owners and published finals independently of receipts.
@@ -273,20 +293,24 @@ pub(super) async fn consistent_anchor(
         ancestor.hash == finalized.hash,
         "latest and finalized branches disagree"
     );
+    dispute_contents(pool, lane, &ancestor.evidence(), &finalized.evidence()).await?;
+    Ok(false)
+}
+
+/// Quarantine contradictory contents even if the current finalized tag is unavailable.
+pub(super) async fn dispute_contents(
+    pool: &sqlx::PgPool,
+    lane: &config::Lane,
+    previous: &serde_json::Value,
+    reported: &serde_json::Value,
+) -> eyre::Result<()> {
     let chain = lane.chain.to_string();
     let mut tx = pool.begin().await?;
     if store::lock_finality(&mut tx, &chain).await? {
-        store::dispute_finalized_history(
-            &mut tx,
-            &chain,
-            None,
-            &ancestor.evidence(),
-            &finalized.evidence(),
-        )
-        .await?;
+        store::dispute_finalized_history(&mut tx, &chain, None, previous, reported).await?;
     }
     tx.commit().await?;
-    Ok(false)
+    Ok(())
 }
 
 /// Reconcile the dedicated EOA with a hash-pinned finalized balance and nonce checkpoint.

@@ -569,9 +569,9 @@ pub struct Observation {
 /// Persist receipt contents first. Even a stale reply can contradict earlier observations.
 pub async fn observe(
     pool: &sqlx::PgPool,
-    id: uuid::Uuid,
-    r: rpc::Receipt,
+    observed: worker::ObservedReceipt,
 ) -> eyre::Result<Option<Observation>> {
+    let (id, r) = observed.into_parts();
     let value = serde_json::to_value(&r)?;
     let evidence = json!({"receipt":value,"source":r.source()?});
     let mut tx = pool.begin().await?;
@@ -649,41 +649,59 @@ pub async fn observe(
         excluded,
     }))
 }
-/// A provisional head extends the durable checkpoint. A final proof uses that checkpoint itself.
-pub enum BranchEvidence {
-    Latest {
-        head: primitives::B256,
-        checkpoint: primitives::B256,
-    },
-    Finalized {
-        checkpoint: primitives::B256,
-        block: serde_json::Value,
-    },
-}
 
-pub async fn assess(
-    pool: &sqlx::PgPool,
-    l: &config::Lane,
-    id: uuid::Uuid,
-    r: &rpc::Receipt,
-    block: &rpc::Block,
-    proof: BranchEvidence,
-) -> eyre::Result<()> {
+/// Only one sealed assessment carries all inputs to the publication transaction.
+///
+/// ```no_run
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn persist(proof: worker::branch::Assessment<'_>) -> eyre::Result<()> {
+///     store::assess(proof).await
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0308
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn skip_membership(receipt: worker::ObservedReceipt) {
+///     store::assess(receipt).await;
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0433
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// fn fabricate(block: &rpc::Block) {
+///     let proof = store::BranchEvidence::Finalized {
+///         checkpoint: block.hash, block: block.evidence(),
+///     };
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0061
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/internal.rs"));
+/// async fn substitute(pool: &sqlx::PgPool, lane: &config::Lane, id: uuid::Uuid,
+///                     receipt: &rpc::Receipt, block: &rpc::Block,
+///                     proof: worker::branch::Assessment<'_>) {
+///     store::assess(pool, lane, id, receipt, block, proof).await;
+/// }
+/// # fn main() {}
+/// ```
+pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Result<()> {
+    let (restored, id, r, block) = proof.subject();
+    let (pool, l) = restored.parts();
     let mut tx = pool.begin().await?;
     let chain = l.chain.to_string();
-    if matches!(proof, BranchEvidence::Finalized { .. }) && !lock_finality(&mut tx, &chain).await? {
+    let finalized = proof.finalized_block().is_some();
+    if finalized && !lock_finality(&mut tx, &chain).await? {
         return Ok(());
     }
     let lane = lock_lane(&mut tx, l).await?;
     let Some(checkpoint) = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")? else {
         return Ok(());
     };
-    let (checkpoint_hash, anchor, finalized_block) = match proof {
-        BranchEvidence::Latest { head, checkpoint } => (checkpoint, head, None),
-        BranchEvidence::Finalized { checkpoint, block } => (checkpoint, checkpoint, Some(block)),
-    };
-    let finalized = finalized_block.is_some();
-    if checkpoint["hash"] != json!(checkpoint_hash)
+    let anchor = proof.anchor();
+    if checkpoint["hash"] != json!(proof.checkpoint())
         || (finalized && lane.try_get::<bool, _>("frozen")?)
     {
         return Ok(());
@@ -695,16 +713,19 @@ pub async fn assess(
         "SELECT stage,body,receipt,canonicality,finality,nonce::text,signed_bytes,
             CASE WHEN reason IN ('rechecking_block_fee','rechecking_block_gas') THEN
                 (SELECT evidence->>'block_hash' FROM observations WHERE request_id=$1 AND evidence->>'finality'='finalized'
-                 ORDER BY seq DESC LIMIT 1) END AS published_block FROM intents WHERE id=$1 FOR UPDATE",
+                 ORDER BY seq DESC LIMIT 1) END AS published_block
+         FROM intents WHERE id=$1 AND chain=$2 AND sender=$3 AND owned AND calls>0 FOR UPDATE",
     )
     .bind(id)
+    .bind(&chain)
+    .bind(l.address.to_string())
     .fetch_one(&mut *tx)
     .await?;
     let stage: String = row.try_get("stage")?;
     if stage == "final" || stage == "disputed" {
         return Ok(());
     }
-    let canonical = r.block_hash == block.hash;
+    let canonical = proof.canonical();
     if let Some(published) = row.try_get::<Option<String>, _>("published_block")?
         && !(finalized && canonical && published == r.block_hash.to_string())
     {
@@ -748,15 +769,15 @@ pub async fn assess(
         .await?;
         return Ok(());
     }
-    if let Some(reported) = finalized_block {
+    if let Some(reported) = proof.finalized_block() {
         let pin = pinned_block(&mut tx, &chain, block.height()).await?;
-        if let Some(previous) = pin.as_ref().filter(|p| conflicts(p, &reported)) {
-            dispute_finalized_history(&mut tx, &chain, None, previous, &reported).await?;
+        if let Some(previous) = pin.as_ref().filter(|p| conflicts(p, reported)) {
+            dispute_finalized_history(&mut tx, &chain, None, previous, reported).await?;
             tx.commit().await?;
             return Ok(());
         }
         if pin.is_none_or(|p| p.get("block").is_none()) {
-            pin_block(&mut tx, l, &reported).await?;
+            pin_block(&mut tx, l, reported).await?;
         }
     }
     let current: Option<serde_json::Value> = row.try_get("receipt")?;
