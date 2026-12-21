@@ -179,20 +179,38 @@ async fn status(
     extract::State(s): extract::State<State>,
     extract::Path(id): extract::Path<uuid::Uuid>,
 ) -> Result<axum::Json<serde_json::Value>, Error> {
-    let row=sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_object(
-        'id', id, 'network',body->'network','chain_id',chain,'sender',sender,'stage',stage,
-        'reason',CASE WHEN stage='tracking' AND nonce<(l.checkpoint->>'nonce')::numeric THEN 'finalized_nonce_consumed'
-            WHEN stage='tracking' AND calls=call_limit THEN 'attempt_budget_exhausted'
-            WHEN stage='tracking' AND cutoff_ms<=floor(extract(epoch from clock_timestamp())*1000)::bigint THEN 'send_deadline_elapsed' ELSE reason END,
-        'revision',i.revision+l.lane_revision,'lane_revision',l.lane_revision,'nonce',nonce::text,'attempt_hashes',CASE WHEN hash IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(hash) END,
-        'broadcast_calls',calls,'broadcast_call_limit',call_limit,'send_deadline_ms',cutoff_ms,'active_sends',stage IN ('accepted','signed','tracking') AND calls<call_limit AND NOT l.frozen
-             AND (nonce IS NULL OR nonce >= (l.checkpoint->>'nonce')::numeric)
-             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint,
-        'lane_frozen',l.frozen,'canonicality',canonicality,'finality',finality,'receipt',receipt,
-        'history',coalesce((SELECT jsonb_agg(evidence - 'source' ORDER BY seq) FROM observations WHERE request_id=i.id),'[]'::jsonb))
-        FROM intents i JOIN sender_lanes l USING(chain,sender) WHERE id=$1")
-        .bind(id).fetch_optional(&s.pool).await?.ok_or(Error::Client(http::StatusCode::NOT_FOUND,"unknown request"))?;
-    Ok(axum::Json(row))
+    let status = sqlx::query_scalar(
+        "WITH request AS (
+            SELECT i.*, l.frozen, l.lane_revision,
+                   nonce IS NOT NULL AND nonce < (l.checkpoint->>'nonce')::numeric AS nonce_consumed,
+                   calls = call_limit AS budget_exhausted,
+                   cutoff_ms <= extract(epoch FROM statement_timestamp()) * 1000 AS deadline_elapsed
+            FROM intents i JOIN sender_lanes l USING (chain, sender)
+            WHERE i.id = $1
+        )
+        SELECT to_jsonb(status) FROM (
+            SELECT id, body->'network' AS network, chain AS chain_id, sender, stage,
+                   CASE WHEN stage <> 'tracking' THEN reason
+                        WHEN nonce_consumed THEN 'finalized_nonce_consumed'
+                        WHEN budget_exhausted THEN 'attempt_budget_exhausted'
+                        WHEN deadline_elapsed THEN 'send_deadline_elapsed'
+                        ELSE reason END AS reason,
+                   revision + lane_revision AS revision, lane_revision, nonce::text AS nonce,
+                   json_array(hash ABSENT ON NULL) AS attempt_hashes,
+                   calls AS broadcast_calls, call_limit AS broadcast_call_limit, cutoff_ms AS send_deadline_ms,
+                   stage IN ('accepted', 'signed', 'tracking')
+                       AND NOT (frozen OR nonce_consumed OR budget_exhausted OR deadline_elapsed) AS active_sends,
+                   frozen AS lane_frozen, canonicality, finality, receipt,
+                   ARRAY(SELECT evidence - 'source' FROM observations
+                         WHERE request_id = request.id ORDER BY seq) AS history
+            FROM request
+        ) AS status",
+    )
+    .bind(id)
+    .fetch_optional(&s.pool)
+    .await?
+    .ok_or(Error::Client(http::StatusCode::NOT_FOUND, "unknown request"))?;
+    Ok(axum::Json(status))
 }
 
 #[cfg(test)]
