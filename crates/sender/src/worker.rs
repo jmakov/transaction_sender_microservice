@@ -275,7 +275,7 @@ async fn funds(
 /// Run one bounded pass. Transport failures preserve ownership, budget and stored bytes.
 pub async fn send_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
     store::expire(pool, l).await?;
-    let rows=sqlx::query("SELECT id,stage,body,hash,calls FROM intents WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
+    let rows=sqlx::query("SELECT id,stage,body,hash,calls,last_send_head::text FROM intents WHERE chain=$1 AND sender=$2 AND stage IN ('accepted','signed','tracking')
         AND NOT EXISTS (SELECT FROM sender_lanes l WHERE (l.chain,l.sender)=(intents.chain,intents.sender)
            AND intents.nonce<(l.checkpoint->>'nonce')::numeric)
         AND calls<call_limit AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint ORDER BY cutoff_ms,id")
@@ -311,6 +311,16 @@ async fn process_intent(
     allocation: &tokio::sync::Mutex<()>,
     row: sqlx::postgres::PgRow,
 ) -> eyre::Result<()> {
+    // The observer covers every pending hash. Only an eligible retry needs its own fresh lookup.
+    // The dispatch claim rechecks the head under lock if another worker advanced it meanwhile.
+    if let Some(sent_at) = row.try_get::<Option<String>, _>("last_send_head")?
+        && latest
+            .height()
+            .checked_sub(sent_at.parse()?)
+            .is_none_or(|heads| heads < lane.retry_heads)
+    {
+        return Ok(());
+    }
     let id: uuid::Uuid = row.try_get("id")?;
     let intent: model::Intent = serde_json::from_value(row.try_get("body")?)?;
     let claim = async |attempt: Option<store::CommittedAttempt>| match attempt {

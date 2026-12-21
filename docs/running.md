@@ -57,6 +57,8 @@ A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET tha
 
 Supplied `logIndex` values must strictly increase in receipt order. The sender checks ordering across partial observations, including after restart. Missing indices can be supplied later.
 
+The observer polls pending receipts each pass. The sender makes its own fresh lookup only when enough heads have elapsed for a retry, then rechecks eligibility when committing the dispatch claim.
+
 - Preflight can overlap within a lane. A request stays accepted without a nonce while a lower reservation awaits its first dispatch claim. Once the claim commits, the next nonce is eligible even while the RPC reply is outstanding. Expiry before the claim releases the lower nonce for the waiting request.
 - One supervisor per database, multiple chain/account lanes. Integer wei arithmetic, a 20% gas-limit margin and `2 × base fee + tip` bound execution fees. New reservations use a finalized, hash-pinned balance. The fast fixture also reserves its configured surcharge estimate plus 25%, rounded up. This is a scripted estimate. A real rollup profile needs a suitable live estimator.
 - The padded gas limit must fit both the observed block and the profile’s `transaction_gas_limit` (positive, default 16,777,216 gas). Set the profile limit for the configured network. New work above either limit returns `refused` with `gas_limit_exceeded` before signing. If the limit drops below a previously signed envelope, `waiting_for_gas_limit` preserves its nonce, native hold and call budget until sending is possible or the window ends.

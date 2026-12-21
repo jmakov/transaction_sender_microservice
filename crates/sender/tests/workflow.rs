@@ -47,6 +47,7 @@ struct Node {
     receipt_unavailable: bool,
     balance_unavailable: bool,
     nonce_unavailable: bool,
+    receipt_reads: usize,
     revert: bool,
     sends: Vec<primitives::Bytes>,
     pool: collections::BTreeMap<(primitives::Address, u64), primitives::B256>,
@@ -74,6 +75,7 @@ impl Node {
             receipt_unavailable: false,
             balance_unavailable: false,
             nonce_unavailable: false,
+            receipt_reads: 0,
             revert: false,
             sends: vec![],
             pool: Default::default(),
@@ -175,6 +177,7 @@ impl Node {
                 json!(hash)
             }
             Some("eth_getTransactionReceipt") => {
+                self.receipt_reads += 1;
                 if let Some(r) = &self.returned_receipt {
                     return Ok(r.clone());
                 }
@@ -1293,6 +1296,35 @@ async fn submit_and_send(f: &LaneFixture, key: &str) -> eyre::Result<String> {
     let path = post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
     worker::send_once(&f.pool, &f.lane).await?;
     Ok(path)
+}
+
+#[tokio::test]
+async fn only_eligible_retries_poll_receipts_in_the_send_worker() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    for key in ["a", "b", "c", "d"] {
+        post(&f.app, key, intent("slow", address(KEY_A)?)).await?;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(f.node.lock().expect("fixture").receipt_reads, 0);
+    worker::observe_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        assert_eq!((n.receipt_reads, n.sends.len()), (4, 4));
+        n.height += 1;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        assert_eq!((n.receipt_reads, n.sends.len()), (4, 4));
+        n.height += 1;
+    }
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let n = f.node.lock().expect("fixture");
+        assert_eq!((n.receipt_reads, n.sends.len()), (8, 8));
+    }
+    f.close().await
 }
 
 fn event_log(index: Option<u64>) -> Value {
