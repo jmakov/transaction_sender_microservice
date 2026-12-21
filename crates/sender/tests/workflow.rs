@@ -38,6 +38,7 @@ struct ReceiptGate {
 }
 #[derive(Clone)]
 struct Node {
+    ambiguous_estimate: bool,
     receipt_gate: Option<ReceiptGate>,
     estimate: u64,
     pinned_nonce_offset: u64,
@@ -67,6 +68,7 @@ struct Node {
 impl Node {
     fn new(chain: u64) -> Self {
         Self {
+            ambiguous_estimate: false,
             estimate: 21_000,
             receipt_gate: None,
             pinned_nonce_offset: 0,
@@ -238,6 +240,13 @@ async fn rpc(
         );
     }
     let result = node.execute(&req).expect("fixture should accept valid RPC");
+    if node.ambiguous_estimate && req["method"] == "eth_estimateGas" {
+        return (
+            http::StatusCode::OK,
+            axum::Json(json!({"jsonrpc":"2.0","id":1,"result":result,
+                "error":{"code":3,"message":"execution reverted"}})),
+        );
+    }
     if req["method"] == "eth_sendRawTransaction" && std::mem::take(&mut node.lost_reply) {
         return (http::StatusCode::BAD_GATEWAY, axum::Json(Value::Null));
     }
@@ -2456,4 +2465,67 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
         );
     }
     f.close().await
+}
+
+#[tokio::test]
+async fn ambiguous_estimate_cannot_authorize_or_permanently_refuse_a_send() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = post(&f.app, "mixed", intent("slow", address(KEY_A)?)).await?;
+    f.node.lock().expect("fixture").ambiguous_estimate = true;
+
+    assert!(worker::send_once(&f.pool, &f.lane).await.is_err());
+    let first = get(&f.app, &path).await?;
+    assert_eq!(first["stage"], "accepted");
+    assert_eq!(first["nonce"], Value::Null);
+    assert_eq!(first["broadcast_calls"], 0);
+
+    f.node.lock().expect("fixture").ambiguous_estimate = false;
+    worker::send_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 1);
+    f.close().await
+}
+
+#[tokio::test]
+async fn partial_receipt_cannot_hide_a_contradictory_outcome() -> eyre::Result<()> {
+    for incomplete in [false, true] {
+        let f = LaneFixture::new(4).await?;
+        let path = submit_and_send(&f, "conflict").await?;
+        f.node.lock().expect("fixture").mine();
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let mut receipt = get(&f.app, &path).await?["receipt"].clone();
+        assert_eq!(receipt["status"], "0x1");
+        receipt["status"] = json!("0x0");
+        receipt["providerDiagnostic"] = json!("private-server-detail");
+        if incomplete {
+            assert!(
+                receipt
+                    .as_object_mut()
+                    .ok_or_eyre("receipt object")?
+                    .remove("effectiveGasPrice")
+                    .is_some()
+            );
+        }
+        {
+            let mut n = f.node.lock().expect("fixture");
+            n.finalized = n.height;
+            n.returned_receipt = Some(receipt);
+        }
+
+        worker::observe_once(&f.pool, &f.lane).await?;
+        let view = get(&f.app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["lane_frozen"], true);
+        assert_eq!(view["finality"], "unconfirmed");
+        assert!(!view.to_string().contains("private-server-detail"));
+        let saved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM observations
+            WHERE evidence->'source'->>'providerDiagnostic'='private-server-detail'
+            AND evidence->'source'->>'status'='0x0')",
+        )
+        .fetch_one(&f.pool)
+        .await?;
+        assert!(saved);
+        f.close().await?;
+    }
+    Ok(())
 }

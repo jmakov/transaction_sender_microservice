@@ -24,11 +24,28 @@ pub(crate) struct Client {
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("RPC unavailable or invalid response")]
+    #[error("RPC unavailable")]
     Unavailable,
+    #[error("invalid RPC response")]
+    InvalidResponse,
     #[error("RPC refused request with code {0}")]
     Refused(i64),
 }
+
+/// Only an unambiguous reply to our request can supply evidence or a rejection code.
+fn response_result(mut data: serde_json::Value) -> Result<serde_json::Value, Error> {
+    if data["id"] != 1 || data["jsonrpc"] != "2.0" {
+        return Err(Error::InvalidResponse);
+    }
+    match (data.get("result"), data.get("error")) {
+        (Some(_), None) => Ok(data["result"].take()),
+        (None, Some(error)) if error["message"].is_string() => Err(Error::Refused(
+            error["code"].as_i64().ok_or(Error::InvalidResponse)?,
+        )),
+        _ => Err(Error::InvalidResponse),
+    }
+}
+
 impl Client {
     pub fn new(url: &str) -> eyre::Result<Self> {
         let url = reqwest::Url::parse(url).map_err(|_| eyre::eyre!("invalid RPC URL"))?;
@@ -52,6 +69,26 @@ impl Client {
         method: &str,
         params: serde_json::Value,
     ) -> Result<T, Error> {
+        serde_json::from_value(self.request(method, params).await?)
+            .map_err(|_| Error::InvalidResponse)
+    }
+
+    /// Keep a non-null receipt intact until its contents can be validated or disputed.
+    pub async fn receipt(
+        &self,
+        hash: primitives::B256,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        let value = self
+            .request("eth_getTransactionReceipt", json!([hash]))
+            .await?;
+        Ok((!value.is_null()).then_some(value))
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, Error> {
         let mut res = self
             .http
             .post(self.url.clone())
@@ -65,22 +102,11 @@ impl Client {
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(|_| Error::Unavailable)? {
             if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
-                return Err(Error::Unavailable);
+                return Err(Error::InvalidResponse);
             }
             bytes.extend_from_slice(&chunk);
         }
-        let mut data: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        if data["id"] != 1 || data["jsonrpc"] != "2.0" {
-            return Err(Error::Unavailable);
-        }
-        if let Some(e) = data.get("error") {
-            return Err(Error::Refused(
-                e["code"].as_i64().ok_or(Error::Unavailable)?,
-            ));
-        }
-        serde_json::from_value(data.get_mut("result").ok_or(Error::Unavailable)?.take())
-            .map_err(|_| Error::Unavailable)
+        response_result(serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?)
     }
     pub async fn chain(&self) -> eyre::Result<u64> {
         Ok(self
@@ -349,6 +375,21 @@ impl Receipt {
 mod tests {
     use alloy::primitives;
     use serde_json::json;
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { rng_seed: proptest::test_runner::RngSeed::Fixed(24302), ..Default::default() })]
+        #[test]
+        fn result_and_error_are_mutually_exclusive(code in proptest::num::i32::ANY, result in proptest::option::of(proptest::num::u64::ANY)) {
+            let mut reply = json!({"jsonrpc":"2.0","id":1,"result":result});
+            assert_eq!(super::response_result(reply.clone()).unwrap(), json!(result));
+            reply["error"] = json!({"code":code,"message":"fixture"});
+            assert!(matches!(super::response_result(reply.clone()), Err(super::Error::InvalidResponse)));
+            assert!(reply.as_object_mut().unwrap().remove("result").is_some());
+            assert!(matches!(super::response_result(reply.clone()), Err(super::Error::Refused(c)) if c == i64::from(code)));
+            reply["error"]["message"] = serde_json::Value::Null;
+            assert!(matches!(super::response_result(reply), Err(super::Error::InvalidResponse)));
+        }
+    }
 
     #[test]
     fn receipt_preserves_unknown_log_positions_and_checks_supplied_positions() -> eyre::Result<()> {

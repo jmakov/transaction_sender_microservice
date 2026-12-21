@@ -69,6 +69,8 @@ A matching RPC reply adds a `submission: rpc_acknowledged` entry to `history` wi
 
 While a lane is frozen, the observer continues checking other dispatched hashes against the stored finalized checkpoint. It can publish provisional canonical inclusion or retraction. New sends and new final receipts require an unfrozen lane.
 
+An RPC reply containing both `result` and `error` defers the operation. Retryable preflight errors leave the same ID eligible within its original deadline. A null receipt or transport outage permits checking previously saved evidence against the chain. An invalid RPC envelope skips promotion on that lookup. A non-null receipt that fails decoding yields `disputed` with `reason: malformed_receipt` and freezes the account. Reconcile the privately stored response with the signed transaction and prior observations before trusting the result.
+
 ## Implemented boundaries
 
 Supplied `logIndex` values must strictly increase in receipt order. The sender checks ordering across partial observations, including after restart. Missing indices can be supplied later.

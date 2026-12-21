@@ -2,6 +2,7 @@
 use crate::{config, model, rpc, store};
 use alloy::primitives;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
 use std::{collections, time};
@@ -431,11 +432,11 @@ async fn process_intent(
     } else {
         let hash = row.try_get::<String, _>("hash")?.parse()?;
         if row.try_get::<i32, _>("calls")? > 0
-            && let Some(receipt) = fetch_receipt(lane, hash).await?
+            && let Some(raw) = lane.rpc.receipt(hash).await?
         {
-            if !validate(pool, id, &intent, hash, &receipt).await? {
+            let Some(receipt) = validate(pool, id, &intent, hash, raw).await? else {
                 return Ok(());
-            }
+            };
             // A stale receipt can survive a reorg in the RPC cache. Only positive
             // ancestry evidence allows a retry while the provider still returns it.
             let block = lane
@@ -464,21 +465,25 @@ async fn refuse_preflight(pool: &sqlx::PgPool, id: uuid::Uuid, reason: &str) -> 
     .await?;
     Ok(())
 }
-async fn fetch_receipt(
-    l: &config::Lane,
-    hash: primitives::B256,
-) -> eyre::Result<Option<rpc::Receipt>> {
-    Ok(l.rpc
-        .call("eth_getTransactionReceipt", json!([hash]))
-        .await?)
-}
+
+/// A partial receipt can contradict a previous success even when a required field is missing.
 async fn validate(
     pool: &sqlx::PgPool,
     id: uuid::Uuid,
     i: &model::Intent,
     hash: primitives::B256,
-    r: &rpc::Receipt,
-) -> eyre::Result<bool> {
+    raw: serde_json::Value,
+) -> eyre::Result<Option<rpc::Receipt>> {
+    let Ok(r) = rpc::Receipt::deserialize(&raw) else {
+        store::dispute(
+            pool,
+            id,
+            json!({"dispute":"malformed_receipt","transaction_hash":hash,"source":raw}),
+            "malformed_receipt",
+        )
+        .await?;
+        return Ok(None);
+    };
     if !r.matches_intent(i, hash) {
         store::dispute(
             pool,
@@ -487,9 +492,9 @@ async fn validate(
             "receipt_mismatch",
         )
         .await?;
-        return Ok(false);
+        return Ok(None);
     }
-    store::observe(pool, id, r).await
+    Ok(store::observe(pool, id, &r).await?.then_some(r))
 }
 /// Audit checkpoints used by outstanding owners and published finals independently of receipts.
 async fn audit_finalized_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::Result<()> {
@@ -649,20 +654,21 @@ async fn observe_hash(
     let intent = serde_json::from_value(row.try_get("body")?)?;
     let hash = row.try_get::<String, _>("hash")?.parse()?;
     let mut candidates: Vec<serde_json::Value> = row.try_get("candidates")?;
-    let error = match fetch_receipt(l, hash).await {
-        Ok(Some(receipt)) => {
-            if !validate(pool, id, &intent, hash, &receipt).await? {
+    let error = match l.rpc.receipt(hash).await {
+        Ok(Some(raw)) => {
+            let Some(receipt) = validate(pool, id, &intent, hash, raw).await? else {
                 return Ok(ObservedReceipts {
                     id,
                     candidates: Vec::new(),
                     lookup_error: None,
                 });
-            }
+            };
             candidates.push(serde_json::to_value(receipt)?);
             None
         }
         Ok(None) => None,
-        Err(error) => Some(error),
+        Err(rpc::Error::InvalidResponse) => return Err(rpc::Error::InvalidResponse.into()),
+        Err(error) => Some(error.into()),
     };
     Ok(ObservedReceipts {
         id,
