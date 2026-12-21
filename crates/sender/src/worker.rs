@@ -563,10 +563,9 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                         id,
                         receipt,
                         block,
-                        store::BranchEvidence {
+                        store::BranchEvidence::Latest {
                             checkpoint,
-                            finalized: false,
-                            anchor: latest_hash,
+                            head: latest_hash,
                         },
                     )
                     .await?;
@@ -596,22 +595,14 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 .await?;
                 continue;
             }
-            let final_anchor = verified
-                .filter(|f| f.height() >= r.block_number.to())
-                .map(|f| f.hash);
-            store::assess(
-                pool,
-                l,
-                id,
-                r,
-                block,
-                store::BranchEvidence {
+            let proof = match verified.filter(|f| f.height() >= r.block_number.to()) {
+                Some(f) => store::BranchEvidence::Finalized(f.hash),
+                None => store::BranchEvidence::Latest {
                     checkpoint,
-                    finalized: final_anchor.is_some(),
-                    anchor: final_anchor.unwrap_or(latest_hash),
+                    head: latest_hash,
                 },
-            )
-            .await?;
+            };
+            store::assess(pool, l, id, r, block, proof).await?;
         }
         walk?;
         finalized?;

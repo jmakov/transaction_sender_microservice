@@ -472,11 +472,13 @@ pub async fn observe(pool: &sqlx::PgPool, id: uuid::Uuid, r: &rpc::Receipt) -> e
     tx.commit().await?;
     Ok(true)
 }
-/// The durable finalized hash that the observed branch extended when evidence was collected.
-pub struct BranchEvidence {
-    pub checkpoint: primitives::B256,
-    pub anchor: primitives::B256,
-    pub finalized: bool,
+/// A provisional head extends the durable checkpoint. A final proof uses that checkpoint itself.
+pub enum BranchEvidence {
+    Latest {
+        head: primitives::B256,
+        checkpoint: primitives::B256,
+    },
+    Finalized(primitives::B256),
 }
 
 pub async fn assess(
@@ -492,12 +494,15 @@ pub async fn assess(
     let Some(checkpoint) = lane.try_get::<Option<serde_json::Value>, _>("checkpoint")? else {
         return Ok(());
     };
-    if lane.try_get::<bool, _>("frozen")? || checkpoint["hash"] != json!(proof.checkpoint) {
+    let (checkpoint_hash, anchor, finalized) = match proof {
+        BranchEvidence::Latest { head, checkpoint } => (checkpoint, head, false),
+        BranchEvidence::Finalized(hash) => (hash, hash, true),
+    };
+    if checkpoint["hash"] != json!(checkpoint_hash)
+        || (finalized && lane.try_get::<bool, _>("frozen")?)
+    {
         return Ok(());
     }
-    let BranchEvidence {
-        finalized, anchor, ..
-    } = proof;
     let finalized_nonce = finalized
         .then(|| serde_json::from_value::<u64>(checkpoint["nonce"].clone()))
         .transpose()?;

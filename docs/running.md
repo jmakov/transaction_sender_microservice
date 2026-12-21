@@ -53,6 +53,8 @@ A successful POST returns `202`, `{"id":"…"}` and a `Location` header. GET tha
 
 `revision` increases on persisted request changes and lane freeze transitions. Polling clients can compare it with the previous GET. `lane_revision` identifies the shared lane change. The send deadline is time-based and can elapse between revisions.
 
+While a lane is frozen, the observer continues checking other dispatched hashes against the stored finalized checkpoint. It can publish provisional canonical inclusion or retraction. New sends and new final receipts require an unfrozen lane.
+
 ## Implemented boundaries
 
 Supplied `logIndex` values must strictly increase in receipt order. The sender checks ordering across partial observations, including after restart. Missing indices can be supplied later.

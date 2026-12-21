@@ -1441,6 +1441,32 @@ async fn sibling_freeze_advances_the_polling_revision_once() -> eyre::Result<()>
 }
 
 #[tokio::test]
+async fn frozen_lane_keeps_observing_other_sent_requests() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = submit_and_finalize(&f).await?;
+    let sibling = submit_and_send(&f, "sibling").await?;
+    let id: uuid::Uuid = serde_json::from_value(get(&f.app, &first).await?["id"].clone())?;
+    sqlx::query("UPDATE intents SET receipt=jsonb_set(receipt,'{gasUsed}','\"0x0\"') WHERE id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &first).await?["stage"], "disputed");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&app, &sibling).await?;
+    assert_eq!(view["canonicality"], "canonical");
+    assert_eq!(view["stage"], "included");
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(view["active_sends"], false);
+    f.close().await
+}
+
+#[tokio::test]
 async fn restart_requires_every_lane_with_send_or_audit_obligations() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let (_, rpc, server) = serve(31338).await?;
