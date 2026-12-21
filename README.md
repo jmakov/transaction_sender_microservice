@@ -12,6 +12,8 @@ Run the acceptance suite from this directory with Rust stable, cargo-nextest and
 
 The script starts disposable PostgreSQL. The tests start two scripted EVM RPC endpoints on loopback. For service configuration and POST/GET examples, see the [local usage guide](docs/running.md).
 
+Run `cargo deny check` to check dependency advisories, licenses, sources and duplicate-version policy. The repo’s license allowlist is in `deny.toml`.
+
 ## Design
 
 PostgreSQL commits the intent before HTTP acknowledgement and owns each chain/account/nonce assignment. Alloy signs an EIP-1559 envelope. Each broadcast consumes a durable call slot. The first committed dispatch claim opens the next nonce on that lane. If an unsent reservation expires, the next eligible request reuses its nonce. A lost reply can lead to sending the same bytes again. Independent submissions can proceed while an earlier receipt awaits finalized ancestry.
