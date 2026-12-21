@@ -307,3 +307,32 @@ impl Receipt {
         Ok(v)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives;
+    use serde_json::json;
+
+    #[test]
+    fn receipt_preserves_unknown_log_positions_and_checks_supplied_positions() -> eyre::Result<()> {
+        let event = json!({"address":primitives::Address::ZERO, "topics":[], "data":"0x"});
+        let mut receipt: super::Receipt = serde_json::from_value(json!({
+            "transactionHash":primitives::B256::ZERO, "blockHash":primitives::B256::ZERO,
+            "blockNumber":"0x1", "status":"0x1", "from":primitives::Address::ZERO,
+            "to":primitives::Address::ZERO, "transactionIndex":"0x0",
+            "gasUsed":"0x5208", "cumulativeGasUsed":"0x5208", "effectiveGasPrice":"0x7",
+            "logs":[event,event,event]
+        }))?;
+        receipt.logs[0].log_index = Some(primitives::U64::from(15));
+        receipt.logs[2].log_index = Some(primitives::U64::from(17));
+        assert!(receipt.logs_consistent());
+        receipt.logs[2].log_index = receipt.logs[0].log_index;
+        assert!(!receipt.logs_consistent());
+        receipt.status = primitives::U64::ZERO;
+        receipt.logs.truncate(1);
+        assert!(!receipt.logs_consistent());
+        receipt.logs.clear();
+        assert!(receipt.logs_consistent());
+        Ok(())
+    }
+}

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Exercise the PostgreSQL workflows explicitly via scripts/check-postgres.sh.
+[[test]]
+name = "workflow"
+test = false
+
 [dependencies]
 alloy = { version = "2.9", default-features = false, features = ["std", "serde", "consensus", "eips", "secp256k1"] }
 axum = "0.8"

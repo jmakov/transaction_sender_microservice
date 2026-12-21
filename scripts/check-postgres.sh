@@ -41,4 +41,4 @@ if [[ $output != *'rollback would destroy sender ownership or request history'* 
 fi
 migrate migrate
 migrate status --exit-code
-cargo +stable nextest run --workspace --all-targets
+cargo +stable nextest run --workspace --lib --test workflow

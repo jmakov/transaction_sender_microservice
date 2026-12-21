@@ -2,9 +2,11 @@
 
 ## Exercise both networks locally
 
+`cargo nextest run` runs the self-contained tests. `cargo test` also runs the dispatch-permit doctest. Both commands work without PostgreSQL, Podman, RPC endpoints or signer settings.
+
 Run `./scripts/check-postgres.sh` from the directory containing `Cargo.toml`. It exercises the migrations on empty PostgreSQL, upgrades a previously frozen lane, verifies that rolling back preserves its public revision, checks the guard against deleting request history, and runs the Rust acceptance suite. The suite supplies its own test-only software keys and loopback RPC servers. One scenario kills the service after node acceptance, replays the client request after restart, and checks the signed bytes. Another kills it before a dispatch claim commits, then verifies that a new request can reclaim the nonce.
 
-With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo +stable nextest run --workspace --all-targets`. Each integration test creates its own schema. Run `cargo +nightly test --doc --workspace` separately to check the single-use dispatch permit.
+With an existing disposable PostgreSQL database on loopback whose name ends with `_test`, set `TEST_DATABASE_URL` and run `cargo nextest run --workspace --lib --test workflow`. Each database-backed test creates its own schema. The same command runs the self-contained tests alongside the workflows.
 
 ## Start the HTTP service
 

@@ -4,7 +4,9 @@ Rust HTTP service for a trusted solver. It accepts a transfer or contract call, 
 
 ## Usage
 
-Run the acceptance suite from this directory with Rust stable, cargo-nextest and Podman.
+Run `cargo nextest run` from this directory for the self-contained tests. These cover request validation, fee calculations, transaction signing and receipt log validation.
+
+For the HTTP-to-final-receipt acceptance suite, use Rust stable, cargo-nextest and Podman.
 
 ```sh
 ./scripts/check-postgres.sh
