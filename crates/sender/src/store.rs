@@ -11,6 +11,7 @@ type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 pub struct Funds {
     pub finalized_nonce: u64,
     pub balance: primitives::U256,
+    pub surcharges_covered: bool,
     pub checkpoint: serde_json::Value,
     pub retry_head: RetryHead,
 }
@@ -81,23 +82,64 @@ pub async fn dispute_finalized_history(
     Ok(())
 }
 
+/// A higher estimate also affects previously dispatched attempts that can still land.
+/// Hold the lane lock across the balance check and every increase. Never shrink a hold.
+pub async fn cover_surcharges(
+    tx: &mut Tx<'_>,
+    l: &config::Lane,
+    balance: primitives::U256,
+) -> eyre::Result<bool> {
+    if l.surcharge.is_zero() {
+        return Ok(true);
+    }
+    // PostgreSQL numeric keeps even an unaffordable aggregate exact beyond U256::MAX.
+    Ok(sqlx::query_scalar(
+        "WITH holds AS (
+            SELECT id,greatest(native_hold,
+                (body->>'value')::numeric + execution_fee + $3::text::numeric) AS required
+            FROM intents WHERE chain=$1 AND sender=$2 AND owned AND stage<>'final'
+        ), coverage AS (
+            SELECT coalesce(sum(required),0) <= $4::text::numeric AS funded FROM holds
+        ), increases AS (
+            UPDATE intents i SET native_hold=h.required FROM holds h, coverage c
+            WHERE i.id=h.id AND c.funded AND i.owned AND i.stage<>'final' AND h.required>i.native_hold
+        )
+        SELECT funded FROM coverage",
+    )
+    .bind(l.chain.to_string())
+    .bind(l.address.to_string())
+    .bind(l.surcharge.to_string())
+    .bind(balance.to_string())
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 /// An opaque attempt reference recovered from a committed row. A dispatch rechecks ownership.
 pub(crate) struct CommittedAttempt(uuid::Uuid);
 pub async fn recover(
     pool: &sqlx::PgPool,
+    lane: &config::Lane,
     id: uuid::Uuid,
     gas_limit: u64,
     base_fee: u128,
 ) -> eyre::Result<Option<CommittedAttempt>> {
-    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT signed_bytes FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
+    let row = sqlx::query(
+        "SELECT signed_bytes,execution_fee>least(fee_ceiling::numeric,$2::text::numeric) AS over_ceiling,
+            native_hold < (body->>'value')::numeric + execution_fee + $3::text::numeric AS underfunded
+        FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking')",
     )
     .bind(id)
+    .bind(lane.ceiling.to_string())
+    .bind(lane.surcharge.to_string())
     .fetch_optional(pool)
     .await?;
-    let Some(bytes) = bytes else { return Ok(None) };
-    let signed = rpc::signed_envelope(&bytes)?;
-    let reason = if signed.gas_limit() > gas_limit {
+    let Some(row) = row else { return Ok(None) };
+    let signed = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
+    let reason = if row.try_get("over_ceiling")? {
+        "waiting_for_fee_ceiling"
+    } else if row.try_get("underfunded")? {
+        "waiting_for_native_funds"
+    } else if signed.gas_limit() > gas_limit {
         "waiting_for_gas_limit"
     } else if signed.max_fee_per_gas() < base_fee {
         "waiting_for_base_fee"
@@ -170,9 +212,10 @@ pub async fn sign(
     let used = row
         .try_get::<String, _>("spent")?
         .parse::<primitives::U256>()?;
-    if f.balance
-        .checked_sub(used)
-        .is_none_or(|available| available < hold)
+    if !f.surcharges_covered
+        || f.balance
+            .checked_sub(used)
+            .is_none_or(|available| available < hold)
     {
         sqlx::query("UPDATE intents SET reason='waiting_for_native_funds', revision=revision+1 WHERE id=$1 AND reason IS DISTINCT FROM 'waiting_for_native_funds'")
             .bind(id).execute(&mut *tx).await?;
@@ -239,7 +282,8 @@ impl CommittedAttempt {
             WHERE id=$1 AND chain=$2 AND sender=$3 AND owned AND stage IN ('signed','tracking') AND calls<call_limit
             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint
             AND (last_send_head IS NULL OR coalesce(retry_from_head,last_send_head)+$5::text::numeric <= $4::text::numeric)
-            AND execution_fee <= $6::text::numeric AND native_hold-(body->>'value')::numeric-execution_fee >= $7::text::numeric
+            AND execution_fee <= least(fee_ceiling::numeric,$6::text::numeric)
+            AND native_hold-(body->>'value')::numeric-execution_fee >= $7::text::numeric
             AND nonce >= $8::text::numeric AND (calls>0 OR nonce-$8::text::numeric = (SELECT count(*) FROM intents p
                 WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
                   AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))

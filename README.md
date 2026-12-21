@@ -36,6 +36,8 @@ An ambiguous RPC envelope cannot authorize a dispatch or prove a preflight rever
 
 An orphaned receipt remains eligible for reassessment until finalized ancestry excludes that block. History retains the exclusion and the original evidence. Tracking continues for other inclusions of the same transaction.
 
+On recovery, a higher surcharge estimate increases outstanding native holds only when the finalized balance covers the full increase. Existing holds survive a lower estimate. A tighter execution-fee ceiling can pause an existing signature without consuming a call.
+
 The finalized block and the corresponding ancestor of the latest head must agree on parent, height, hash, gas fields and ordered transaction hashes. Each account checkpoint retains those fields and a digest of the ordered hashes for later audits. Conflicting contents for one finalized hash trigger the same chain-wide freeze as conflicting finalized hashes.
 
 Each lane audits its finalized checkpoint while it owns a nonce or has published final receipts, including after the last send attempt. If the provider reports an older finalized height, the sender compares its hash with retained checkpoints and finalized receipts at that height. A proven finalized block hash conflict freezes all senders on that chain and disputes their published finals, even during an account RPC outage. Other networks continue. Inconsistent finalized balance or nonce evidence freezes only the affected account. An unexplained nonce advance freezes allocation. A consumed finalized nonce ends retries while receipt tracking continues.

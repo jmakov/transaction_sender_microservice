@@ -391,9 +391,18 @@ struct LaneFixture {
 }
 impl LaneFixture {
     fn configured_lane(rpc: &str, max_calls: i32) -> eyre::Result<config::Lane> {
+        Self::lane_with_fees(rpc, max_calls, "3000000000000000", "0")
+    }
+
+    fn lane_with_fees(
+        rpc: &str,
+        max_calls: i32,
+        ceiling: &str,
+        surcharge: &str,
+    ) -> eyre::Result<config::Lane> {
         let profile = json!([{"name":"slow","chain_id":31337,"rpc_env":"RPC","finality":"finalized_head",
-            "retry_heads":2,"max_broadcast_calls":max_calls,
-            "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":"3000000000000000"}]}]);
+            "retry_heads":2,"max_broadcast_calls":max_calls,"surcharge_estimate_wei":surcharge,
+            "senders":[{"address":address(KEY_A)?,"key_env":"KEY","fee_ceiling_wei":ceiling}]}]);
         config::lanes(&profile.to_string(), |key| match key {
             "RPC" => Some(rpc.to_owned()),
             "KEY" => Some(KEY_A.to_owned()),
@@ -454,10 +463,7 @@ fn miner_keeps_gapped_nonces_queued_per_sender() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
-    let f = LaneFixture::new(4).await?;
-    let intent = intent("slow", address(KEY_A)?);
+async fn defer_first_claim(f: &LaneFixture) -> eyre::Result<String> {
     // Defer this owner's first claim without holding the lane lock across the second POST.
     // Other reservations and dispatches still execute all their ordinary database statements.
     sqlx::raw_sql(
@@ -468,14 +474,19 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     )
     .execute(&f.pool)
     .await?;
-    let first = post(&f.app, "first", intent.clone()).await?;
-    worker::send_once(&f.pool, &f.lane).await?;
+    let first = submit_and_send(f, "first").await?;
     let reserved = get(&f.app, &first).await?;
     assert_eq!(reserved["stage"], "signed");
     assert_eq!(reserved["nonce"], "0");
     assert_eq!(reserved["broadcast_calls"], 0);
+    Ok(first)
+}
 
-    let second = post(&f.app, "second", intent).await?;
+#[tokio::test]
+async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = defer_first_claim(&f).await?;
+    let second = post(&f.app, "second", intent("slow", address(KEY_A)?)).await?;
     worker::send_once(&f.pool, &f.lane).await?;
     let queued = get(&f.app, &second).await?;
     assert_eq!(queued["nonce"], Value::Null);
@@ -497,6 +508,128 @@ async fn allocation_waits_for_the_first_committed_claim() -> eyre::Result<()> {
     f.node.lock().expect("healthy fixture").mine();
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &second).await?["stage"], "included");
+    f.close().await
+}
+
+#[tokio::test]
+async fn restart_funds_the_new_surcharge_before_claiming_the_same_signature() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let first = defer_first_claim(&f).await?;
+    let saved = get(&f.app, &first).await?;
+    sqlx::query("DROP TRIGGER defer_claim ON intents")
+        .execute(&f.pool)
+        .await?;
+    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    let later = post(&app, "later", intent("slow", address(KEY_A)?)).await?;
+    for _ in 0..2 {
+        worker::send_once(&f.pool, &lane).await?;
+    }
+    let view = get(&app, &first).await?;
+    assert_eq!(view["broadcast_calls"], 1);
+    for key in [
+        "attempt_hashes",
+        "nonce",
+        "broadcast_call_limit",
+        "send_deadline_ms",
+    ] {
+        assert_eq!(view[key], saved[key]);
+    }
+    let holds: Vec<String> =
+        sqlx::query_scalar("SELECT native_hold::text FROM intents ORDER BY nonce")
+            .fetch_all(&f.pool)
+            .await?;
+    assert_eq!(holds, ["302403", "302403"]);
+    assert_eq!(get(&app, &later).await?["nonce"], "1");
+    // Restoring the cheaper profile cannot release an outstanding hold.
+    f.node.lock().expect("fixture").height += 2;
+    worker::send_once(&f.pool, &f.lane).await?;
+    let held: String = sqlx::query_scalar("SELECT sum(native_hold)::text FROM intents")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(held, "604806");
+    f.close().await
+}
+
+#[tokio::test]
+async fn restart_waits_for_authorized_funding_without_spending_a_claim() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").balance_wei = 302_402;
+    let first = defer_first_claim(&f).await?;
+    sqlx::query("DROP TRIGGER defer_claim ON intents")
+        .execute(&f.pool)
+        .await?;
+    for (ceiling, reason) in [
+        ("302399", "waiting_for_fee_ceiling"),
+        ("302400", "waiting_for_native_funds"),
+    ] {
+        let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, ceiling, "1")?;
+        let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+        worker::send_once(&f.pool, &lane).await?;
+        let view = get(&app, &first).await?;
+        assert_eq!(view["reason"], reason);
+        assert_eq!(view["stage"], "signed");
+        assert_eq!(view["broadcast_calls"], 0);
+        worker::send_once(&f.pool, &lane).await?;
+        assert_eq!(get(&app, &first).await?["revision"], view["revision"]);
+    }
+    assert!(f.node.lock().expect("fixture").sends.is_empty());
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.balance_wei = 302_403;
+        n.height += 1;
+        n.finalized = n.height;
+    }
+    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    worker::send_once(&f.pool, &lane).await?;
+    assert_eq!(get(&f.app, &first).await?["broadcast_calls"], 1);
+    f.close().await
+}
+
+#[tokio::test]
+async fn concurrent_recovery_reserves_once_and_expiry_keeps_a_possible_send() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    f.node.lock().expect("fixture").balance_wei = 302_403;
+    let path = submit_and_send(&f, "first").await?;
+    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 4, "302400", "1")?;
+    f.node.lock().expect("fixture").height += 2;
+    tokio::try_join!(
+        worker::send_once(&f.pool, &lane),
+        worker::send_once(&f.pool, &lane),
+    )?;
+    assert_eq!(get(&f.app, &path).await?["broadcast_calls"], 2);
+    {
+        let n = f.node.lock().expect("fixture");
+        assert_eq!(n.sends.len(), 2);
+        assert_eq!(n.sends[0], n.sends[1]);
+    }
+    sqlx::query("UPDATE intents SET cutoff_ms=0")
+        .execute(&f.pool)
+        .await?;
+    worker::send_once(&f.pool, &lane).await?;
+    let held: (bool, String) = sqlx::query_as("SELECT owned,native_hold::text FROM intents")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(held, (true, "302403".to_owned()));
+    assert_eq!(get(&f.app, &path).await?["reason"], "send_deadline_elapsed");
+    f.close().await
+}
+
+#[tokio::test]
+async fn higher_surcharge_covers_exhausted_claims_before_new_allocations() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    f.node.lock().expect("fixture").balance_wei = 604_805;
+    let first = submit_and_send(&f, "first").await?;
+    let lane = LaneFixture::lane_with_fees(&f.rpc_url, 1, "302400", "1")?;
+    let app = api::router(f.pool.clone(), vec![lane.clone()]).await?;
+    let later = post(&app, "later", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &lane).await?;
+    assert_eq!(get(&app, &first).await?["broadcast_calls"], 1);
+    assert_eq!(
+        get(&app, &later).await?["reason"],
+        "waiting_for_native_funds"
+    );
+    assert_eq!(f.node.lock().expect("fixture").sends.len(), 1);
     f.close().await
 }
 

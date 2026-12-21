@@ -340,10 +340,12 @@ async fn funds(
         sqlx::query("UPDATE sender_lanes SET start_nonce=$3::text::numeric,verified_owner_nonce=$3::text::numeric WHERE chain=$1 AND sender=$2")
             .bind(l.chain.to_string()).bind(l.address.to_string()).bind(nonce.to_string()).execute(&mut *tx).await?;
     }
+    let surcharges_covered = store::cover_surcharges(&mut tx, l, balance).await?;
     tx.commit().await?;
     Ok(Some(store::Funds {
         finalized_nonce: nonce,
         balance,
+        surcharges_covered,
         checkpoint,
         retry_head,
     }))
@@ -495,7 +497,8 @@ async fn process_intent(
                 }
             }
         }
-        claim(store::recover(pool, id, gas_limit, latest.base_fee_per_gas.to()).await?).await?
+        claim(store::recover(pool, lane, id, gas_limit, latest.base_fee_per_gas.to()).await?)
+            .await?
     };
     if let Some(permit) = permit {
         permit.send(pool).await?;

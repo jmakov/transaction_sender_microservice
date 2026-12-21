@@ -256,7 +256,7 @@ components:
             expired_before_broadcast and refused end a request before dispatch. disputed flags contradictory evidence.
         reason:
           type: [string, 'null']
-          description: Machine-readable detail when available. Examples include attempt_budget_exhausted, send_deadline_elapsed and finalized_nonce_consumed.
+          description: Machine-readable detail when available. Examples include waiting_for_fee_ceiling, waiting_for_native_funds, attempt_budget_exhausted, send_deadline_elapsed and finalized_nonce_consumed.
         revision: {type: integer, format: int64, minimum: 1, description: Includes request and lane changes. A deadline can expire between revisions.}
         lane_revision: {type: integer, format: int64, minimum: 0}
         nonce: {type: [string, 'null'], pattern: '^[0-9]+$', description: Decimal account nonce when assigned.}
