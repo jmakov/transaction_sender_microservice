@@ -22,6 +22,8 @@ Run `cargo deny check` to check dependency advisories, licenses, sources and dup
 
 ## Design
 
+The [worker supervisor](crates/sender/src/worker.rs) runs [submission](crates/sender/src/worker/submission.rs), [receipt observation](crates/sender/src/worker/receipts.rs) and [checkpoint audits](crates/sender/src/worker/checkpoint.rs) on independent schedules. PostgreSQL transactions in [store.rs](crates/sender/src/store.rs) protect ownership and publication across these tasks.
+
 Each chain/sender admits up to 4,096 requests awaiting inclusion. Included receipts count only toward the separate outstanding-request limit (131,072 by default). A stalled finality source can consume that larger allowance. Nonce ownership, fee ceilings and native-balance reservations still govern dispatch.
 
 GET reports `blocked_by_nonce` when an earlier nonce on the same lane still awaits inclusion. Its reason, age and remaining calls help explain a delay while independent dispatch continues. A missing receipt alone cannot establish eviction.
