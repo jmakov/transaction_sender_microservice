@@ -4,7 +4,7 @@ use alloy::primitives;
 use futures_util::{StreamExt, stream};
 use serde_json::json;
 use sqlx::Row;
-use std::time;
+use std::{collections, time};
 
 pub use crate::store::DispatchPermit;
 
@@ -381,10 +381,19 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
     }
     if !receipts.is_empty() {
         let latest = l.rpc.block("latest").await?;
+        let latest_hash = latest.hash;
         let finalized = l.rpc.block("finalized").await;
+        let mut blocks: collections::BTreeMap<_, _> = receipts
+            .iter()
+            .map(|(_, r)| (r.block_number.to::<u64>(), None))
+            .collect();
+        if let Ok(f) = &finalized {
+            blocks.insert(f.height(), None);
+        }
+        let walk = l.rpc.fill_ancestors(latest, &mut blocks).await;
         let mut verified = None;
         if let Ok(f) = &finalized
-            && let Some(parent) = l.rpc.ancestor(latest.clone(), f.height()).await?
+            && let Some(Some(parent)) = blocks.get(&f.height())
         {
             if parent.hash != f.hash {
                 return Err(eyre::eyre!("latest and finalized branches disagree"));
@@ -397,7 +406,7 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
             }
         }
         for (id, r) in receipts {
-            let Some(block) = l.rpc.ancestor(latest.clone(), r.block_number.to()).await? else {
+            let Some(Some(block)) = blocks.get(&r.block_number.to::<u64>()) else {
                 continue;
             };
             let canonical = block.hash == r.block_hash;
@@ -426,10 +435,11 @@ async fn observe_receipts_once(pool: &sqlx::PgPool, l: &config::Lane) -> eyre::R
                 &r,
                 canonical,
                 final_anchor.is_some(),
-                final_anchor.unwrap_or(latest.hash),
+                final_anchor.unwrap_or(latest_hash),
             )
             .await?;
         }
+        walk?;
         finalized?;
     }
     if let Some(e) = error {

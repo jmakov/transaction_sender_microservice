@@ -32,6 +32,8 @@ struct Node {
     estimate: u64,
     pinned_nonce_offset: u64,
     returned_receipt: Option<Value>,
+    ancestor_reads: usize,
+    missing_parent: Option<u64>,
     gas_limit: u64,
     balance_wei: u64,
     chain: u64,
@@ -53,6 +55,8 @@ impl Node {
             estimate: 21_000,
             pinned_nonce_offset: 0,
             returned_receipt: None,
+            ancestor_reads: 0,
+            missing_parent: None,
             gas_limit: 2_000_000,
             balance_wei: 1_000_000_000_000_000_000,
             chain,
@@ -116,7 +120,12 @@ impl Node {
             } else {
                 self.height
             }),
-            Some("eth_getBlockByHash") => self.lookup(&p[0]).map_or(Value::Null, |n| self.block(n)),
+            Some("eth_getBlockByHash") => {
+                self.ancestor_reads += 1;
+                self.lookup(&p[0])
+                    .filter(|n| Some(*n) != self.missing_parent)
+                    .map_or(Value::Null, |n| self.block(n))
+            }
             Some("eth_getBalance") => json!(format!("{:#x}", self.balance_wei)),
             Some("eth_getTransactionCount") => {
                 let addr: primitives::Address = serde_json::from_value(p[0].clone())?;
@@ -960,6 +969,28 @@ async fn orphan_receipt_allows_an_authorized_exact_byte_retry() -> eyre::Result<
 }
 
 #[tokio::test]
+async fn receipt_batch_walks_each_shared_parent_once() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let body = intent("slow", address(KEY_A)?);
+    let first = post(&f.app, "first", body.clone()).await?;
+    let second = post(&f.app, "second", body).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.height += 3;
+        n.ancestor_reads = 0;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let reads = f.node.lock().expect("fixture").ancestor_reads;
+
+    assert_eq!(get(&f.app, &first).await?["stage"], "included");
+    assert_eq!(get(&f.app, &second).await?["stage"], "included");
+    assert_eq!(reads, 4);
+    f.close().await
+}
+
+#[tokio::test]
 async fn receipt_must_fit_the_signed_execution_envelope() -> eyre::Result<()> {
     let f = LaneFixture::new(4).await?;
     let id = post(&f.app, "review", intent("slow", address(KEY_A)?)).await?;
@@ -1054,6 +1085,32 @@ async fn exhausted_owner_still_audits_its_reservation_checkpoint() -> eyre::Resu
     );
     worker::observe_once(&f.pool, &f.lane).await?;
     assert_eq!(get(&f.app, &id).await?["revision"], s["revision"]);
+    f.close().await
+}
+
+#[tokio::test]
+async fn unavailable_parent_preserves_verified_descendants() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let id = post(&f.app, "partial-proof", intent("slow", address(KEY_A)?)).await?;
+    worker::send_once(&f.pool, &f.lane).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.height += 2;
+        n.missing_parent = Some(1);
+    }
+    let error = worker::observe_once(&f.pool, &f.lane).await.unwrap_err();
+    assert!(error.to_string().contains("missing ancestor"), "{error}");
+    let provisional = get(&f.app, &id).await?;
+    assert_eq!(provisional["stage"], "included");
+    assert_eq!(provisional["canonicality"], "canonical");
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.missing_parent = None;
+        n.finalized = n.height;
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    assert_eq!(get(&f.app, &id).await?["stage"], "final");
     f.close().await
 }
 

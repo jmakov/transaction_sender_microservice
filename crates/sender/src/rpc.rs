@@ -4,7 +4,7 @@ use alloy::eips::eip2718::Decodable2718;
 use alloy::{consensus, primitives};
 use eyre::OptionExt;
 use serde_json::json;
-use std::time;
+use std::{collections, time};
 
 #[derive(Clone)]
 pub(crate) struct Client {
@@ -94,18 +94,45 @@ impl Client {
             return Ok(None);
         }
         while head.height() > number {
-            let parent = self
-                .call::<Option<Block>>("eth_getBlockByHash", json!([head.parent_hash, false]))
-                .await?
-                .ok_or_eyre("missing ancestor")?;
-            eyre::ensure!(
-                parent.hash == head.parent_hash
-                    && parent.height().checked_add(1) == Some(head.height()),
-                "inconsistent ancestry"
-            );
-            head = parent;
+            head = self.parent(head.parent_hash, head.height()).await?;
         }
         Ok(Some(head))
+    }
+
+    /// Walk one pinned branch once. Keep only requested heights, including verified
+    /// descendants above an unavailable parent. The caller discards the map after this pass.
+    pub async fn fill_ancestors(
+        &self,
+        mut head: Block,
+        blocks: &mut collections::BTreeMap<u64, Option<Block>>,
+    ) -> eyre::Result<()> {
+        let Some(&lowest) = blocks.keys().next() else {
+            return Ok(());
+        };
+        while head.height() >= lowest {
+            let height = head.height();
+            let parent = head.parent_hash;
+            if let Some(slot) = blocks.get_mut(&height) {
+                *slot = Some(head);
+            }
+            if height == lowest {
+                break;
+            }
+            head = self.parent(parent, height).await?;
+        }
+        Ok(())
+    }
+
+    async fn parent(&self, hash: primitives::B256, child_height: u64) -> eyre::Result<Block> {
+        let parent = self
+            .call::<Option<Block>>("eth_getBlockByHash", json!([hash, false]))
+            .await?
+            .ok_or_eyre("missing ancestor")?;
+        eyre::ensure!(
+            parent.hash == hash && parent.height().checked_add(1) == Some(child_height),
+            "inconsistent ancestry"
+        );
+        Ok(parent)
     }
 }
 #[derive(Clone, serde::Deserialize)]
