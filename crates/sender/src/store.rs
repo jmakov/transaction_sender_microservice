@@ -346,10 +346,8 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
     loop {
         let rows = sqlx::query(
             "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,
-                EXISTS(SELECT FROM observations o WHERE o.request_id=i.id
-                 AND o.evidence->'receipt'->>'blockHash'=i.receipt->>'blockHash'
-                 AND o.evidence->'receipt' ? 'status'
-                 AND o.evidence->'receipt'->'status' IS DISTINCT FROM i.receipt->'status') AS outcome_conflict,
+                ARRAY(SELECT DISTINCT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id
+                 AND o.evidence->'receipt'->>'blockHash'=i.receipt->>'blockHash') AS observations,
                 (SELECT evidence FROM observations o WHERE o.request_id=i.id
                  AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence->>'canonicality'='canonical'
                  ORDER BY seq DESC LIMIT 1) AS proof
@@ -364,7 +362,25 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
         }
         for row in rows {
             let id = row.try_get("id")?;
-            let receipt: rpc::Receipt = serde_json::from_value(row.try_get("receipt")?)?;
+            after = Some(id);
+            let saved = row.try_get::<serde_json::Value, _>("receipt")?;
+            let observations = row.try_get::<Vec<serde_json::Value>, _>("observations")?;
+            let mut merged = saved.clone();
+            if observations.is_empty()
+                || !observations
+                    .iter()
+                    .all(|raw| merge_fields(&mut merged, raw))
+            {
+                dispute(
+                    pool,
+                    id,
+                    json!({"invalid_receipt":saved}),
+                    "receipt_mismatch",
+                )
+                .await?;
+                continue;
+            }
+            let receipt: rpc::Receipt = serde_json::from_value(merged.clone())?;
             let tx = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
             let proof = row
                 .try_get::<Option<serde_json::Value>, _>("proof")?
@@ -378,10 +394,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
             let transaction_count: Option<u64> =
                 serde_json::from_value(proof["block_transaction_count"].clone())?;
             let intent = serde_json::from_value(row.try_get("body")?)?;
-            if !receipt.matches_intent(&intent, *tx.tx_hash())
-                || !receipt.matches_envelope(&tx)
-                || row.try_get::<bool, _>("outcome_conflict")?
-            {
+            if !receipt.matches_intent(&intent, *tx.tx_hash()) || !receipt.matches_envelope(&tx) {
                 dispute(
                     pool,
                     id,
@@ -409,27 +422,35 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                     "receipt_gas_conflict",
                 )
                 .await?;
-            } else if row.try_get::<String, _>("canonicality")? == "canonical"
-                && (base.is_none()
-                    || gas_used.is_none()
-                    || gas_limit.is_none()
-                    || transaction_count.is_none())
-            {
-                let reason = if base.is_none() {
-                    "rechecking_block_fee"
-                } else {
-                    "rechecking_block_gas"
-                };
-                // Preserve published evidence while reacquiring fields older senders did not store.
-                sqlx::query("WITH revised AS (
+            } else {
+                if saved != merged {
+                    sqlx::query("UPDATE intents SET receipt=$2,revision=revision+1 WHERE id=$1")
+                        .bind(id)
+                        .bind(merged)
+                        .execute(pool)
+                        .await?;
+                }
+                if row.try_get::<String, _>("canonicality")? == "canonical"
+                    && (base.is_none()
+                        || gas_used.is_none()
+                        || gas_limit.is_none()
+                        || transaction_count.is_none())
+                {
+                    let reason = if base.is_none() {
+                        "rechecking_block_fee"
+                    } else {
+                        "rechecking_block_gas"
+                    };
+                    // Preserve published evidence while reacquiring fields older senders did not store.
+                    sqlx::query("WITH revised AS (
                     UPDATE intents SET stage='included',canonicality='unknown',finality='included',
                     reason=$3,revision=revision+1 WHERE id=$1 AND canonicality='canonical'
                     AND stage IN ('included','final') RETURNING id)
                     INSERT INTO observations(request_id,evidence)
                     SELECT id,jsonb_build_object('recheck',CASE WHEN $3='rechecking_block_fee' THEN 'inclusion_block_fee' ELSE 'inclusion_block_gas' END,'block_hash',$2::text) FROM revised")
                     .bind(id).bind(receipt.block_hash.to_string()).bind(reason).execute(pool).await?;
+                }
             }
-            after = Some(id);
         }
     }
 }

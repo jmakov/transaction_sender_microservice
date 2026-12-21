@@ -1378,12 +1378,14 @@ async fn restart_checks_saved_receipts_before_serving_get() -> eyre::Result<()> 
 }
 
 #[tokio::test]
-async fn restart_disputes_inconsistent_receipt_identity_or_status() -> eyre::Result<()> {
+async fn restart_disputes_receipts_that_conflict_with_saved_observations() -> eyre::Result<()> {
     for change in [
         json!({"from":address(KEY_B)?}),
         json!({"to":address(KEY_B)?}),
         json!({"status":"0x2"}),
         json!({"status":"0x0"}),
+        json!({"logs":[event_log(Some(0))]}),
+        json!({"blockNumber":"0xff"}),
     ] {
         let f = LaneFixture::new(4).await?;
         let path = submit_and_finalize(&f).await?;
@@ -1398,6 +1400,25 @@ async fn restart_disputes_inconsistent_receipt_identity_or_status() -> eyre::Res
         f.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn restart_restores_compatible_optional_receipt_evidence_once() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_finalize(&f).await?;
+    sqlx::query(
+        "UPDATE observations SET evidence=jsonb_set(evidence,'{receipt,type}','\"0x2\"')
+        WHERE evidence ? 'receipt'",
+    )
+    .execute(&f.pool)
+    .await?;
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    let restored = get(&app, &path).await?;
+    assert_eq!(restored["stage"], "final");
+    assert_eq!(restored["receipt"]["type"], "0x2");
+    let app = api::router(f.pool.clone(), vec![f.lane.clone()]).await?;
+    assert_eq!(get(&app, &path).await?["revision"], restored["revision"]);
+    f.close().await
 }
 
 #[tokio::test]
@@ -1584,6 +1605,37 @@ fn event_log(index: Option<u64>) -> Value {
         log["logIndex"] = json!(format!("0x{index:x}"));
     }
     log
+}
+
+#[tokio::test]
+async fn inconsistent_log_bloom_disputes_receipt_before_publication() -> eyre::Result<()> {
+    let f = LaneFixture::new(4).await?;
+    let path = submit_and_send(&f, "log-summary").await?;
+    let sent = get(&f.app, &path).await?;
+    {
+        let mut n = f.node.lock().expect("fixture");
+        n.mine();
+        n.finalized = n.height;
+        let mut receipt = n.execute(
+            &json!({"method":"eth_getTransactionReceipt","params":[sent["attempt_hashes"][0]]}),
+        )?;
+        receipt["logs"] = json!([event_log(Some(0))]);
+        receipt["logsBloom"] = json!(primitives::Bloom::ZERO);
+        n.returned_receipt = Some(receipt);
+    }
+    worker::observe_once(&f.pool, &f.lane).await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["lane_frozen"], true);
+    assert!(view["receipt"].is_null());
+    assert!(
+        view["history"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .any(|e| e["invalid_receipt"]["logsBloom"] == json!(primitives::Bloom::ZERO))
+    );
+    f.close().await
 }
 
 #[tokio::test]

@@ -246,7 +246,7 @@ impl Receipt {
             && self.status.to::<u64>() <= 1
     }
 
-    /// Supplied log positions and identities must describe this one ordered inclusion.
+    /// Supplied log positions, identities and bloom must describe this one ordered inclusion.
     pub fn logs_consistent(&self) -> bool {
         (!self.status.is_zero() || self.logs.is_empty())
             && self
@@ -265,6 +265,13 @@ impl Receipt {
                         .transaction_index
                         .is_none_or(|n| n == self.transaction_index)
                     && log.topics.len() <= 4
+            })
+            && self.logs_bloom.is_none_or(|reported| {
+                let mut computed = primitives::Bloom::ZERO;
+                for log in &self.logs {
+                    computed.accrue_raw_log(log.address, &log.topics);
+                }
+                computed == reported
             })
     }
 
@@ -344,6 +351,14 @@ mod tests {
         receipt.logs[0].log_index = Some(primitives::U64::from(15));
         receipt.logs[2].log_index = Some(primitives::U64::from(17));
         assert!(receipt.logs_consistent());
+        receipt.logs[0].topics.push(primitives::B256::ZERO);
+        let mut bloom = primitives::Bloom::ZERO;
+        bloom.accrue_raw_log(primitives::Address::ZERO, &[primitives::B256::ZERO]);
+        receipt.logs_bloom = Some(bloom);
+        assert!(receipt.logs_consistent());
+        receipt.logs[0].topics.clear();
+        assert!(!receipt.logs_consistent());
+        receipt.logs_bloom = None;
         receipt.logs[2].log_index = receipt.logs[0].log_index;
         assert!(!receipt.logs_consistent());
         receipt.status = primitives::U64::ZERO;
