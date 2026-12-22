@@ -485,14 +485,21 @@ impl Receipt {
             && self.effective_gas_price.to::<u128>() <= tx.max_fee_per_gas()
     }
 
+    /// The full signed limit must fit at this position, before unused gas is returned.
     pub fn fits_block_gas(
         &self,
+        signed_limit: u64,
         used: primitives::U64,
         limit: primitives::U64,
         transaction_count: u64,
     ) -> bool {
         let index = self.transaction_index.to::<u64>();
-        self.cumulative_gas_used <= used
+        let required = self
+            .cumulative_gas_used
+            .checked_sub(self.gas_used)
+            .and_then(|prior| prior.checked_add(primitives::U64::from(signed_limit)));
+        required.is_some_and(|gas| gas <= limit)
+            && self.cumulative_gas_used <= used
             && used <= limit
             && transaction_count.checked_sub(1).is_some_and(|last| {
                 index < last || (index == last && self.cumulative_gas_used == used)
@@ -551,17 +558,36 @@ mod tests {
         }
     }
 
-    /// Allow missing log indices while rejecting inconsistent order, bloom or revert evidence.
-    #[test]
-    fn receipt_preserves_unknown_log_positions_and_checks_supplied_positions() -> eyre::Result<()> {
-        let event = json!({"address":primitives::Address::ZERO, "topics":[], "data":"0x"});
-        let mut receipt: super::Receipt = serde_json::from_value(json!({
+    /// Supply a valid first inclusion so each test can vary one kind of evidence.
+    fn receipt_with_logs(logs: serde_json::Value) -> eyre::Result<super::Receipt> {
+        Ok(serde_json::from_value(json!({
             "transactionHash":primitives::B256::ZERO, "blockHash":primitives::B256::ZERO,
             "blockNumber":"0x1", "status":"0x1", "from":primitives::Address::ZERO,
             "to":primitives::Address::ZERO, "transactionIndex":"0x0",
             "gasUsed":"0x5208", "cumulativeGasUsed":"0x5208", "effectiveGasPrice":"0x7",
-            "logs":[event,event,event]
-        }))?;
+            "logs":logs
+        }))?)
+    }
+
+    /// Earlier transactions reduce the gas available even when both receipts fit after refunds.
+    #[test]
+    fn signed_limit_must_fit_the_remaining_block_gas() -> eyre::Result<()> {
+        let mut receipt = receipt_with_logs(json!([]))?;
+        receipt.transaction_index = primitives::U64::from(1);
+        let used = primitives::U64::from(42_000);
+        receipt.cumulative_gas_used = used;
+        let limit = primitives::U64::from(46_200);
+        assert!(receipt.fits_block_gas(25_200, used, limit, 2));
+        assert!(!receipt.fits_block_gas(25_201, used, limit, 2));
+        assert!(!receipt.fits_block_gas(u64::MAX, used, primitives::U64::MAX, 2));
+        Ok(())
+    }
+
+    /// Allow missing log indices while rejecting inconsistent order, bloom or revert evidence.
+    #[test]
+    fn receipt_preserves_unknown_log_positions_and_checks_supplied_positions() -> eyre::Result<()> {
+        let event = json!({"address":primitives::Address::ZERO, "topics":[], "data":"0x"});
+        let mut receipt = receipt_with_logs(json!([event, event, event]))?;
         receipt.logs[0].log_index = Some(primitives::U64::from(15));
         receipt.logs[2].log_index = Some(primitives::U64::from(17));
         assert!(receipt.logs_consistent());

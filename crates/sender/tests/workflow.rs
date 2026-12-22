@@ -2903,6 +2903,47 @@ async fn cumulative_gas_must_fit_the_inclusion_block() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A receipt may report little gas used even when the signed limit could not fit in the block.
+#[tokio::test]
+async fn inclusion_block_must_fit_the_signed_gas_limit() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_send(&f, "gas").await?;
+    {
+        let mut node = f.node.lock().expect("fixture");
+        node.mine();
+        node.finalized = node.height;
+        let height = node.height;
+        assert!(node.gas_limits.insert(height, 24_000).is_none());
+    }
+    f.lane.observe_once().await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "receipt_gas_conflict");
+    assert_eq!(view["lane_frozen"], true);
+    f.close().await
+}
+
+/// Reopening a final must enforce the same signed gas limit as live branch assessment.
+#[tokio::test]
+async fn restart_checks_the_signed_gas_limit_in_saved_proof() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_finalize(&f).await?;
+    // 24,000 covers the reported 21,000 gas used, but the envelope reserved 25,200.
+    let revised = sqlx::query(
+        "UPDATE observations SET evidence=jsonb_set(evidence,'{block_gas_limit}','\"0x5dc0\"')
+         WHERE evidence->>'finality'='finalized'",
+    )
+    .execute(&f.pool)
+    .await?;
+    assert_eq!(revised.rows_affected(), 1);
+    let view = get(&f.reopen().await?, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "receipt_gas_conflict");
+    assert_eq!(view["finality"], "unconfirmed");
+    assert_eq!(view["lane_frozen"], true);
+    f.close().await
+}
+
 /// Check later receipts against actual block gas used as well as the block gas limit.
 #[tokio::test]
 async fn later_transaction_cumulative_gas_must_fit_the_block_gas_used() -> eyre::Result<()> {

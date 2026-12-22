@@ -33,7 +33,7 @@ The [compile checks](../crates/sender/tests/compile_checks/crate_modules.rs) exe
 
 ## Gas and native funds
 
-Use integer wei. The [quote](../crates/sender/src/model.rs) rounds the estimated gas up with 20% headroom. The padded limit must fit both the network policy and the block. The price cap is `2 × base fee + suggested priority fee` in wei per gas.
+Use integer wei. The [quote](../crates/sender/src/model.rs) rounds the estimated gas up with 20% headroom. The padded limit must fit both the network policy and the block. At inclusion and on restart, check that the full signed limit fits after subtracting gas spent by earlier transactions in the block. The price cap is `2 × base fee + suggested priority fee` in wei per gas.
 
 - Compare `gas limit × price cap` against the tighter of the request and configured execution ceilings.
 - Reserve `value + maximum execution fee + ceil(surcharge estimate × 1.25)`. For example, 21,000 gas at a 12 wei/gas cap, 1 wei of value and a 101 wei estimate require `25,200 × 12 + 1 + 127 = 302,528 wei`.

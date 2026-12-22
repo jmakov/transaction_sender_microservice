@@ -356,11 +356,11 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                     "receipt_fee_conflict",
                 )
                 .await?;
-            } else if gas_used
-                .zip(gas_limit)
-                .zip(transaction_count)
-                .is_some_and(|((used, limit), count)| !receipt.fits_block_gas(used, limit, count))
-            {
+            } else if gas_used.zip(gas_limit).zip(transaction_count).is_some_and(
+                |((used, limit), count)| {
+                    !receipt.fits_block_gas(tx.gas_limit(), used, limit, count)
+                },
+            ) {
                 dispute(
                     pool,
                     id,
@@ -643,7 +643,13 @@ pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Resul
     }
     let transaction_count = u64::try_from(block.transactions.len())?;
     if !r.matches_envelope(&signed)
-        || (canonical && !r.fits_block_gas(block.gas_used, block.gas_limit, transaction_count))
+        || (canonical
+            && !r.fits_block_gas(
+                signed.gas_limit(),
+                block.gas_used,
+                block.gas_limit,
+                transaction_count,
+            ))
     {
         tx.rollback().await?;
         dispute(pool, id, json!({"invalid_receipt":r, "block_gas_used":block.gas_used,"block_gas_limit":block.gas_limit}), "receipt_gas_conflict").await?;
