@@ -51,7 +51,6 @@ struct RpcGate {
 }
 
 /// Script one chain's heads, mempool, receipts and failures so tests control the order of evidence.
-#[derive(Clone)]
 struct Node {
     /// Report a conflicting transaction list while keeping the finalized hash unchanged.
     omit_finalized_transactions: bool,

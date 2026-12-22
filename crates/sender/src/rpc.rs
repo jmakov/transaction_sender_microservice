@@ -386,7 +386,7 @@ impl Block {
         json!({"blockHash":self.hash,"requireCanonical":true})
     }
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Receipt {
     pub transaction_hash: primitives::B256,
@@ -410,7 +410,7 @@ pub(crate) struct Receipt {
     #[serde(flatten, skip_serializing)]
     extensions: serde_json::Map<String, serde_json::Value>,
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Log {
     pub address: primitives::Address,

@@ -2,7 +2,7 @@
 use alloy::primitives;
 use eyre::OptionExt;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intent {
     pub network: String,

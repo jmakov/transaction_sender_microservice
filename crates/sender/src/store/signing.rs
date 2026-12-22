@@ -308,7 +308,7 @@ mod tests {
         let quote = crate::model::Quote::new(21_000, 5, 2)?;
         assert_eq!(lanes.profiles().len(), 2);
         for (lane, chain) in lanes.profiles().iter().zip([31337, 31338]) {
-            let intent: crate::model::Intent = serde_json::from_value(json!({
+            let mut intent: crate::model::Intent = serde_json::from_value(json!({
                 "network":chain.to_string(), "sender":sender, "to":primitives::Address::ZERO,
                 "value":"17", "data":"0xabcd"
             }))?;
@@ -324,13 +324,14 @@ mod tests {
             assert_eq!(tx.gas_limit(), 25_200);
             assert_eq!(tx.max_fee_per_gas(), 12);
             assert_eq!(tx.max_priority_fee_per_gas(), Some(2));
-            let mut other = intent.clone();
-            other.sender = primitives::Address::ZERO;
-            assert!(attempt::decode(&bytes, &other, chain, 7, hash).is_err());
             assert!(attempt::decode(&bytes, &intent, 1, 7, hash).is_err());
             assert!(attempt::decode(&bytes, &intent, chain, 8, hash).is_err());
             assert!(attempt::decode(&bytes, &intent, chain, 7, primitives::B256::ZERO).is_err());
-            assert_eq!(quote.sign(&intent, lane, 7), (bytes, hash));
+            let (repeated_bytes, repeated_hash) = quote.sign(&intent, lane, 7);
+            assert_eq!(repeated_bytes, bytes);
+            assert_eq!(repeated_hash, hash);
+            intent.sender = primitives::Address::ZERO;
+            assert!(attempt::decode(&bytes, &intent, chain, 7, hash).is_err());
         }
         Ok(())
     }
