@@ -77,12 +77,24 @@ curl -fsS "$api/transactions/$id" | jq '{stage, reason, active_sends, attempt_ha
 
 [Rust types](docs/design-considerations.md#where-rust-enforces-ordering) enforce the order of operations. Only a preflighted intent can reach signing, and each broadcast consumes a [single-use permit](crates/sender/src/store/dispatch.rs). Writing to PostgreSQL before dispatch adds latency but preserves nonce ownership, spending limits and potentially live payments across restarts. Keeping every distinct receipt observation also means storage grows over time.
 
+- Rust: transitions are predefined, we can enforce that in Rust with typestate pattern at compile time
+| Where | Transition |
+|---|---|
+| Receipt assessment | ObservedReceipt → Included → Finalized / Orphaned |
+| Branch verification | UnverifiedBranch → VerifiedBranch |
+| Preflight and signing | AcceptedIntent → PreflightedIntent → CommittedAttempt |
+| Startup | ConfiguredLanes → RestoredLanes → Running |
+
+- Multiple EVMs: each one has specifics that affects the final state of our TX, so went with a policy patter per EVM
+
 ### Why return an ID and poll for a receipt?
 
 A blocking POST could time out after the node accepted a payment. Returning `202` with a stable ID and `Location` as soon as the intent is durable keeps RPC latency out of the submission path. Workers then estimate gas, sign and broadcast. Polling `GET /transactions/{id}` reads the saved hash, receipt and history without calling the node. Clients can reconnect easily at the cost of extra reads and some detection delay.
 
 ### What assumptions does the sender make?
 
+- Service controls sender on each chain
+- Each TX has same priority
 - One instance owns each database. The service exclusively controls its funded externally owned accounts (EOAs).
 - Each [network profile](docs/running.md#network-profiles) names environment variables for its RPC URL and each account's private key. Nodes must support EIP-1559, hash-pinned account reads and a verifiable `finalized` head.
 - The solver owns ERC-20 inventory and verifies business effects, such as checking an allowance before submitting a fill. A separate settlement system authorizes release.
@@ -131,11 +143,19 @@ The API binds to loopback without authentication. Anyone with access can spend f
 
 Throughput is unmeasured. At 300 distinct first broadcasts per second across four equally busy accounts, each needs 75 per second. That allows about 13.3 ms of serialized work per transaction at saturation. One account handling all traffic has 3.33 ms. See the [capacity estimate](docs/design-considerations.md#capacity-and-latency).
 
+### Tradeoffs considered
+Performance. Current implementation is using a DB. Even with async queries the perf doesn't scale.
+
+
 ### What would I improve with more time?
 
-1. Measure sustained first broadcasts, queue growth and p95/p99 latency with receipt tracking active. Test balanced traffic and a single busy account.
-2. Add fee-only replacements within authorization. Track every candidate hash so a late original receipt still counts.
-3. Wake workers on admission and new heads, retaining periodic polling for missed events. Export sanitized telemetry to OpenObserve.
+- Performance: would explore how to move bottlenecks out of hot loops. One such example is asset reservations. Usually the accounts can be partitioned and a process handling N accounts can have local cache instead of asking 1 source of truth about the state every time. It's how reservation is done quickly on an exchange.
+- explore what else we can move at compile time check
+- invest in a simulator that replays real network traffic and benchmarks each architectural decision
+	- try to reproduce latency spikes in Tokio that we'll see in production and address them before going to prod
+- Measure sustained first broadcasts, queue growth and p95/p99 latency with receipt tracking active. Test balanced traffic and a single busy account.
+- Add fee-only replacements within authorization. Track every candidate hash so a late original receipt still counts.
+- Wake workers on admission and new heads, retaining periodic polling for missed events. Export sanitized telemetry to OpenObserve.
 
 ### How were coding agents used?
 
