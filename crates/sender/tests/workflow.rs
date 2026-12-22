@@ -3066,38 +3066,62 @@ async fn shorter_fork_restarts_retry_interval_only_after_proven_divergence() -> 
     f.close().await
 }
 
+/// Change the durable request while the estimator holds its original inputs. Poll both
+/// futures so an early worker exit fails the test instead of leaving it waiting on the gate.
+async fn update_during_preflight(f: &LaneFixture, gas: u64, update: &str) -> eyre::Result<()> {
+    let gate = RpcGate {
+        method: "eth_estimateGas",
+        argument: None,
+        entered: Default::default(),
+        release: Default::default(),
+    };
+    {
+        let mut node = f.node.lock().expect("fixture");
+        node.estimate = gas;
+        node.rpc_gate = Some(gate.clone());
+    }
+    let pass = f.lane.send_once();
+    tokio::pin!(pass);
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        result = &mut pass => eyre::bail!("preflight did not reach gas estimation: {result:?}"),
+    }
+    assert_eq!(
+        sqlx::query(update).execute(&f.pool).await?.rows_affected(),
+        1
+    );
+    gate.release.notify_one();
+    pass.await
+}
+
+/// A late refusal cannot replace an elapsed deadline with a different terminal reason.
+#[tokio::test]
+async fn deadline_during_preflight_wins_over_late_refusal() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = post(&f.app, "late", intent("slow", address(KEY_A)?)).await?;
+    update_during_preflight(&f, 2_000_000, "UPDATE intents SET cutoff_ms=0").await?;
+    f.lane.send_once().await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "expired_before_broadcast");
+    assert_eq!(view["reason"], "send_deadline_elapsed");
+    assert_eq!(view["broadcast_calls"], 0);
+    assert_eq!(view["nonce"], Value::Null);
+    assert!(f.node.lock().expect("fixture").sends.is_empty());
+    f.close().await
+}
+
 /// Discard a stale gas estimate or refusal if the stored request changed while RPC was pending.
 #[tokio::test]
 async fn preflight_cannot_sign_or_refuse_a_different_stored_intent() -> eyre::Result<()> {
     for gas in [21_000, 14_000_000] {
         let f = LaneFixture::new(4).await?;
         let path = post(&f.app, "preflight", intent("slow", address(KEY_A)?)).await?;
-        let gate = RpcGate {
-            method: "eth_estimateGas",
-            argument: None,
-            entered: Default::default(),
-            release: Default::default(),
-        };
-        {
-            let mut node = f.node.lock().expect("fixture");
-            node.estimate = gas;
-            node.rpc_gate = Some(gate.clone());
-        }
-
-        // Simulate a changed database row while the provider still holds the old request.
-        {
-            let pass = f.lane.send_once();
-            tokio::pin!(pass);
-            tokio::select! {
-                () = gate.entered.notified() => {}
-                result = &mut pass => eyre::bail!("preflight did not reach gas estimation: {result:?}"),
-            }
-            sqlx::query("UPDATE intents SET body=jsonb_set(body,'{value}',to_jsonb('41'::text))")
-                .execute(&f.pool)
-                .await?;
-            gate.release.notify_one();
-            pass.await?;
-        }
+        update_during_preflight(
+            &f,
+            gas,
+            "UPDATE intents SET body=jsonb_set(body,'{value}',to_jsonb('41'::text))",
+        )
+        .await?;
 
         let status = get(&f.app, &path).await?;
         assert_eq!(status["stage"], "accepted");

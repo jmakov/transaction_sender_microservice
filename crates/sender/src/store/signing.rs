@@ -133,12 +133,13 @@ impl<'pass> AcceptedIntent<'pass> {
         }))
     }
 
-    /// A concurrent pass may already have signed or expired the request.
+    /// Leave late estimates to the expiry sweep, even if it has not run since the cutoff.
     async fn refuse(self, reason: &str) -> eyre::Result<()> {
         let (pool, lane) = self.pass.restored().parts();
         sqlx::query(
             "UPDATE intents SET stage='refused', reason=$2, revision=revision+1
-             WHERE id=$1 AND stage='accepted' AND chain=$3 AND sender=$4 AND body=$5",
+             WHERE id=$1 AND stage='accepted' AND chain=$3 AND sender=$4 AND body=$5
+             AND cutoff_ms>floor(extract(epoch from clock_timestamp())*1000)::bigint",
         )
         .bind(self.id)
         .bind(reason)
