@@ -6,19 +6,21 @@ Rust HTTP service for a trusted solver. Submit an EVM transfer or contract call,
 
 ## Usage
 
-Run commands from the repo root with stable Rust. To try the whole workflow without configuring keys or nodes, run the optional PostgreSQL suite below.
+Run commands from the repo root with stable Rust.
 
 ### Run tests
 
-All three commands run without PostgreSQL or RPC. The first requires cargo-nextest and the last requires nightly Rust.
+Stable Rust runs the default suite, including doctests, without PostgreSQL or RPC.
 
 ```sh
-cargo nextest run                     # Fast checks
-cargo test --workspace                # Includes Rust doctests
-cargo +nightly test --doc --workspace # Also verify expected compiler error codes
+cargo test --workspace
 ```
 
-With Podman and cargo-nextest, `./scripts/check-postgres.sh` exercises migrations and runs the full suite against disposable PostgreSQL 17 and scripted loopback RPCs. It covers concurrent sends, process crashes, retries, reorgs and finality. The script cleans up its database on exit.
+#### Optional checks
+
+- **Fast feedback.** Use `cargo nextest run` to skip doctests. Requires cargo-nextest.
+- **Nightly diagnostics.** Stable checks that `compile_fail` examples fail to compile. Run `cargo +nightly test --doc --workspace` to also verify the expected error codes, such as `E0382` when a caller reuses a consumed dispatch permit.
+- **End-to-end workflows.** With Podman and cargo-nextest installed, `./scripts/check-postgres.sh` exercises migrations, concurrent sends, crashes, retries, reorgs and finality using disposable PostgreSQL 17 and scripted loopback RPCs. It needs no external keys or nodes and cleans up its database on exit.
 
 ### Migrate PostgreSQL
 
