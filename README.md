@@ -2,7 +2,7 @@
 
 Rust HTTP service for a trusted solver. Submit an EVM transfer or contract call, get a durable request ID, then poll for the signed transaction hash, provisional receipt and finalized outcome. One process supports multiple networks and dedicated sender accounts.
 
-[HTTP contract](docs/openapi.yaml) · [Local setup and troubleshooting](docs/running.md) · [Design and interactive scenarios](docs/design-considerations.md)
+[HTTP contract](docs/openapi.yaml) · [Local setup and troubleshooting](docs/running.md) · [Design answers](#design) · [Interactive scenarios](docs/design-considerations.md#interactive-scenarios)
 
 ## Usage
 
@@ -73,15 +73,70 @@ curl -fsS "$api/transactions/$id" | jq '{stage, reason, active_sends, attempt_ha
 
 ## Design
 
-- **Concurrency.** Each chain and sender pair owns a nonce sequence. The first committed dispatch claim for nonce `n` opens `n+1`. Independent transactions can share a block while finality checks continue separately.
-- **Recovery.** Persist signed bytes before dispatch. Charge one durable call slot before each send. A crash can waste a slot, but restart cannot exceed the budget. Replays use identical bytes.
-- **Tradeoffs.** Asynchronous submission keeps slow RPCs and finality waits out of the POST. Polling survives disconnects at the cost of extra reads and detection delay. Reserving native funds against a finalized balance reduces available capital during finality stalls.
-- **Assumptions.** Run one instance per database, give it exclusive control of its accounts and restrict loopback access to trusted clients. The solver verifies business effects and manages tokens. Settlement authorization stays downstream.
+### Why Rust and PostgreSQL?
 
-### What I would improve
+[Rust types](docs/design-considerations.md#where-rust-enforces-ordering) enforce the order of operations. Only a preflighted intent can reach signing, and each broadcast consumes a [single-use permit](crates/sender/src/store/dispatch.rs). Writing to PostgreSQL before dispatch adds latency but preserves nonce ownership, spending limits and potentially live payments across restarts. Keeping every distinct receipt observation also means storage grows over time.
 
-Validate the [capacity estimate](docs/design-considerations.md#capacity-and-latency) against the assessment target of hundreds of transactions per second. Measure queueing and RPC costs before adding head notifications. Add fee-only replacements within authorization and export diagnostics to OpenObserve. Throughput and tail latency remain unmeasured.
+### Why return an ID and poll for a receipt?
 
-### Agent use
+A blocking POST could time out after the node accepted a payment. Returning `202` with a stable ID and `Location` as soon as the intent is durable keeps RPC latency out of the submission path. Workers then estimate gas, sign and broadcast. Polling `GET /transactions/{id}` reads the saved hash, receipt and history without calling the node. Clients can reconnect easily at the cost of extra reads and some detection delay.
 
-Codex helped map failure cases, implement the Rust service, write tests and review the changes. Regression tests exercise the selected policies against scripted RPC failures and sender restarts with PostgreSQL state.
+### What assumptions does the sender make?
+
+- One instance owns each database. The service exclusively controls its funded externally owned accounts (EOAs).
+- Each [network profile](docs/running.md#network-profiles) names environment variables for its RPC URL and each account's private key. Nodes must support EIP-1559, hash-pinned account reads and a verifiable `finalized` head.
+- The solver owns ERC-20 inventory and verifies business effects, such as checking an allowance before submitting a fill. A separate settlement system authorizes release.
+
+### How can one account send multiple transactions per block safely?
+
+Workers estimate independent calls concurrently. PostgreSQL serializes nonce allocation per chain and sender. Once the first broadcast claim for `n` commits, `n+1` can proceed without waiting for a receipt. This prevents a gap if `n` expires before its first claim.
+
+A stalled low nonce can still block later transactions on that account. GET identifies the blocker. Unexplained nonce use freezes the affected account on that chain. Other funded accounts can continue.
+
+### How do idempotency and crash recovery work?
+
+PostgreSQL binds each service-wide `Idempotency-Key` to the normalized intent. Matching retries recover the ID. A changed intent returns `409`. A fresh key can cause a second payment.
+
+The sender commits the nonce, native funds reservation, signed bytes and hash together. Before each RPC broadcast it durably spends one call slot. A crash can waste a slot. Recovery rechecks the signature and can resend only the same bytes within the remaining budget.
+
+### How are gas and fees selected?
+
+The gas limit is `ceil(eth_estimateGas × 1.20)`, subject to network and block limits. The EIP-1559 price cap is `2 × base fee + suggested priority fee`. Both margins allow for changes before inclusion. The maximum execution fee, `gas limit × price cap`, must fit the account ceiling and any tighter request ceiling.
+
+The sender reserves native value plus the maximum execution fee against a finalized balance. A rollup surcharge estimate gets 25% headroom, rounded up, outside the hard execution ceiling. Holding funds until finalized debits are visible reduces available capital when finality stalls.
+
+### When do retries stop, and what if no receipt arrives?
+
+By default, sending stops after **four broadcast calls total** or **90 seconds from admission**, whichever comes first. Queueing and preflight count toward the window. A client can shorten it. After the configured number of advancing heads, the worker looks up the receipt before retrying identical bytes. Workers back off independently on RPC errors. V1 never cancels or reprices a transaction.
+
+| Evidence | Client result |
+|---|---|
+| Permanent refusal or expiry before the first claim | `refused` or `expired_before_broadcast`. No transaction was sent. |
+| Possible broadcast, no receipt, sending stopped | `tracking` with `active_sends: false`. Observation continues because a late inclusion is still possible. |
+| Provisional receipt | `included`. A reorg can orphan the receipt. History retains the observation. |
+| Verified inclusion in finalized history | `final` with status `0x1` for success or `0x0` for revert. Both consume the nonce. |
+| Conflicting execution evidence | `disputed`. Pause downstream release and investigate the stored observations. |
+
+A separate worker audits finalized history even when receipt lookups return null. A proven conflict disputes published finals and freezes the affected chain.
+
+### How are failures diagnosed?
+
+Trace the request ID through [local logs](docs/running.md#startup-and-local-logs) and inspect `reason`, `history` and any blocking nonce on GET. HTTP `429` indicates an admission limit and `503` a storage failure. OpenObserve export is planned. The first metrics would cover queue age, RPC latency, retries and time to inclusion and finality.
+
+### What protects the keys and funds?
+
+The API binds to loopback without authentication. Anyone with access can spend from configured accounts. Restrict access to the server environment, database and backups. Signed bytes can be rebroadcast without the key. The sender checks each key against its address and verifies chain identity before sending. A consistently dishonest node can still mislead it.
+
+### Can it sustain hundreds of transactions per second?
+
+Throughput is unmeasured. At 300 distinct first broadcasts per second across four equally busy accounts, each needs 75 per second. That allows about 13.3 ms of serialized work per transaction at saturation. One account handling all traffic has 3.33 ms. See the [capacity estimate](docs/design-considerations.md#capacity-and-latency).
+
+### What would I improve with more time?
+
+1. Measure sustained first broadcasts, queue growth and p95/p99 latency with receipt tracking active. Test balanced traffic and a single busy account.
+2. Add fee-only replacements within authorization. Track every candidate hash so a late original receipt still counts.
+3. Wake workers on admission and new heads, retaining periodic polling for missed events. Export sanitized telemetry to OpenObserve.
+
+### How were coding agents used?
+
+Codex helped map failure cases, compare designs, implement Rust and SQL, write tests and documentation, and review changes against the assessment. [Compile checks](crates/sender/tests/compile_checks/crate_modules.rs) exercise invalid state transitions. [Workflow tests](crates/sender/tests/workflow.rs) reproduce races, including a second submission while the first nonce claim is paused.

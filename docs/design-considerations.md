@@ -90,7 +90,7 @@ Today the sender emits local [tracing events](running.md#startup-and-local-logs)
 
 ## Interactive scenarios
 
-Open the local Archify HTML files in a browser. The [editable sources](diagrams/sources) are alongside them. These are design walkthroughs. Fee bumps, chain-specific milestones, event streaming and telemetry export are future work.
+Open the standalone Archify HTML files in a browser. These are design walkthroughs. Fee bumps, chain-specific milestones, event streaming and telemetry export are future work.
 
 | Follow | Walkthroughs |
 |---|---|
