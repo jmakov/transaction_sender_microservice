@@ -24,10 +24,12 @@ For `approve → fill`, the solver checks the required allowance before submitti
 
 | Boundary | Compile-time guarantee | Runtime check |
 |---|---|---|
-| [Startup](../crates/sender/src/config/startup.rs) | `ConfiguredLanes → RestoredLanes → Running`. Only restored lanes can serve or run workers. | Required identities, saved receipts and finality proofs match the database. |
+| [Startup](../crates/sender/src/config/startup.rs) | `ConfiguredLanes → RestoredLanes → Running`. Only restored lanes can serve or run workers. | Verify saved signatures, including exhausted attempts, then check receipts and finality proofs. |
 | [Signing](../crates/sender/src/store/signing.rs) | `AcceptedIntent → PreflightedIntent → CommittedAttempt`. The signing module owns the key. | Lock and recheck the stored body, authorization, checkpoint and nonce ownership after RPC. |
-| [Broadcast](../crates/sender/src/store/dispatch.rs) | A committed claim yields one consumable `DispatchPermit`. The [RPC client](../crates/sender/src/rpc.rs) exposes specific reads. | Bind endpoint, bytes and deadline to the claim. Compare any returned hash with the local hash. |
+| [Broadcast](../crates/sender/src/store/dispatch.rs) | A committed claim yields one consumable `DispatchPermit`. The [RPC client](../crates/sender/src/rpc.rs) exposes specific reads. | The claimed bytes must match the hash signed or reconciled in this pass. Compare the RPC reply with that same hash. |
 | [Receipt assessment](../crates/sender/src/worker/receipts/branch.rs) | Only a verified branch can bind a receipt and its block into a single-use assessment. | Check membership, execution facts, ancestry and the current checkpoint before publication. |
+
+The [signature verifier](../crates/sender/src/store/attempt.rs) recovers the signer and checks the chain, nonce, recipient, value, calldata, transaction hash and maximum execution fee against the stored request. A mismatch freezes that lane and disputes the request. A failed claim rolls back its call debit before any broadcast.
 
 The [compile checks](../crates/sender/tests/compile_checks/crate_modules.rs) exercise internal callers. [Workflow tests](../crates/sender/tests/workflow.rs) cover races, restart and contradictory data. [OpenAPI validation](../crates/sender/tests/openapi/validation.rs) checks published examples and actual response bodies.
 

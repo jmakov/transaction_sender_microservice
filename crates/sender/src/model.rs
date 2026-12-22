@@ -67,6 +67,11 @@ mod optional_wei {
     }
 }
 
+/// A u64 gas limit times a u128 price fits in U256 without rounding.
+pub(crate) fn execution_fee(gas: u64, price_wei: u128) -> primitives::U256 {
+    primitives::U256::from(gas) * primitives::U256::from(price_wei)
+}
+
 pub struct Quote {
     pub gas: u64,
     pub fee: u128,
@@ -86,7 +91,7 @@ impl Quote {
         Ok(Self { gas, fee, tip })
     }
     pub fn execution(&self) -> primitives::U256 {
-        primitives::U256::from(self.gas) * primitives::U256::from(self.fee)
+        execution_fee(self.gas, self.fee)
     }
 }
 

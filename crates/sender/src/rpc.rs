@@ -1,6 +1,5 @@
 //! A bounded JSON-RPC transport. Each permit corresponds to one raw send HTTP call.
 use alloy::consensus::Transaction;
-use alloy::eips::eip2718::Decodable2718;
 use alloy::{consensus, primitives};
 use eyre::OptionExt;
 use serde_json::json;
@@ -425,14 +424,6 @@ pub(crate) struct Log {
     pub removed: Option<bool>,
     #[serde(flatten, skip_serializing)]
     extensions: serde_json::Map<String, serde_json::Value>,
-}
-pub(crate) fn signed_envelope(mut bytes: &[u8]) -> eyre::Result<consensus::TxEnvelope> {
-    let tx = consensus::TxEnvelope::decode_2718(&mut bytes)?;
-    eyre::ensure!(
-        bytes.is_empty() && tx.is_eip1559(),
-        "invalid stored type-2 envelope"
-    );
-    Ok(tx)
 }
 impl Receipt {
     pub fn matches_intent(&self, intent: &crate::model::Intent, hash: primitives::B256) -> bool {

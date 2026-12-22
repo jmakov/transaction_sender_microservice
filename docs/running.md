@@ -45,6 +45,7 @@ Poll the `Location` from POST. Read `reason`, `active_sends` and blocker fields 
 | `attempt_budget_exhausted`, `send_deadline_elapsed` or `finalized_nonce_consumed` | Sending has stopped. Continue polling the same ID. A late receipt can still arrive. |
 | `waiting_for_base_fee`, `waiting_for_gas_limit` or `waiting_for_fee_ceiling` | Check current block and profile limits against the signed attempt. Waiting consumes no call slot. |
 | `waiting_for_native_funds` | Check finalized funds and all reservations, including increased surcharges on old attempts. |
+| `signed_attempt_mismatch` | Stop using this lane. Compare the stored intent, signer, nonce, hash and fee with the original submission. Keep signed bytes private. An earlier broadcast may still execute. |
 | `included` or `final` | Inspect `receipt.status`, `canonicality` and `finality`. A provisional receipt can be orphaned. Check `history` for retractions and later inclusions. |
 | `refused` or `expired_before_broadcast` | No dispatch was claimed. Correct the cause before creating a new intent. |
 | `disputed` or `lane_frozen: true` | Pause downstream release. Compare stored evidence with the configured chain and account. A finalized block conflict affects every sender on that chain. |

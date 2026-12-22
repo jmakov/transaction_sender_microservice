@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
 
+mod attempt;
 mod dispatch;
 pub(crate) mod signing;
 
@@ -158,6 +159,7 @@ pub async fn cover_surcharges(
 /// ```
 pub(crate) struct CommittedAttempt<'pass> {
     id: uuid::Uuid,
+    hash: primitives::B256,
     pass: &'pass worker::SendPass<'pass>,
 }
 
@@ -175,10 +177,11 @@ pub(crate) struct CommittedAttempt<'pass> {
 pub async fn recover(
     attempt: worker::ReconciledAttempt<'_>,
 ) -> eyre::Result<Option<CommittedAttempt<'_>>> {
-    let (pass, id) = attempt.into_parts();
+    let (pass, id, hash) = attempt.into_parts();
     let (pool, lane) = pass.restored().parts();
     let row = sqlx::query(
-        "SELECT signed_bytes,execution_fee>least(fee_ceiling::numeric,$2::text::numeric) AS over_ceiling,
+        "SELECT chain,sender,body,nonce::text,hash,signed_bytes,execution_fee::text,fee_ceiling,
+            execution_fee>least(fee_ceiling::numeric,$2::text::numeric) AS over_ceiling,
             native_hold < (body->>'value')::numeric + execution_fee + $3::text::numeric AS underfunded
         FROM intents WHERE id=$1 AND owned AND stage IN ('signed','tracking') AND chain=$4 AND sender=$5",
     )
@@ -190,17 +193,20 @@ pub async fn recover(
     .fetch_optional(pool)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    let signed = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
+    let Some(signed) = attempt::verify(&row)?.filter(|a| a.envelope().tx_hash() == &hash) else {
+        attempt::dispute(pool, id).await?;
+        return Ok(None);
+    };
     let reason = if row.try_get("over_ceiling")? {
         "waiting_for_fee_ceiling"
     } else if row.try_get("underfunded")? {
         "waiting_for_native_funds"
-    } else if signed.gas_limit() > pass.gas_limit() {
+    } else if signed.envelope().gas_limit() > pass.gas_limit() {
         "waiting_for_gas_limit"
-    } else if signed.max_fee_per_gas() < pass.base_fee() {
+    } else if signed.envelope().max_fee_per_gas() < pass.base_fee() {
         "waiting_for_base_fee"
     } else {
-        return Ok(Some(CommittedAttempt { id, pass }));
+        return Ok(Some(CommittedAttempt { id, hash, pass }));
     };
     sqlx::query(
         "UPDATE intents SET reason=$2,revision=revision+1
@@ -262,12 +268,13 @@ pub async fn dispute(
     tracing::error!(%id,reason,event="lane.evidence_disputed");
     Ok(())
 }
-/// Check projections written by older senders before GET or the workers can consume them.
-pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
+/// Validate outstanding signatures and published evidence before GET or workers can consume them.
+pub async fn verify_saved_attempts(pool: &sqlx::PgPool) -> eyre::Result<()> {
     let mut after: Option<uuid::Uuid> = None;
     loop {
         let rows = sqlx::query(
-            "SELECT i.id,i.body,i.receipt,i.signed_bytes,i.canonicality,p.evidence AS proof,
+            "SELECT i.id,i.chain,i.sender,i.body,i.nonce::text,i.hash,i.signed_bytes,i.execution_fee::text,i.fee_ceiling,
+                i.receipt,i.canonicality,p.evidence AS proof,
                 ARRAY(SELECT DISTINCT o.evidence->'receipt' FROM observations o WHERE o.request_id=i.id
                  AND o.evidence->'receipt'->>'blockHash'=i.receipt->>'blockHash') AS observations,
                 (i.stage='final' OR i.finality='finalized') AND (
@@ -285,7 +292,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 AND evidence->>'block_hash'=i.receipt->>'blockHash' AND evidence ? 'canonicality'
                 ORDER BY seq DESC LIMIT 1
             ) p ON true
-            WHERE (i.stage='final' OR i.finality='finalized' OR (i.stage='included' AND i.receipt IS NOT NULL))
+            WHERE (i.stage IN ('signed','tracking','included','final') OR i.finality='finalized')
             AND ($1::uuid IS NULL OR i.id > $1) ORDER BY i.id LIMIT 64",
         )
         .bind(after)
@@ -309,7 +316,14 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 .await?;
                 continue;
             }
-            let saved = row.try_get::<serde_json::Value, _>("receipt")?;
+            let Some(verified) = attempt::verify(&row)? else {
+                attempt::dispute(pool, id).await?;
+                continue;
+            };
+            // Even a request with no receipt and no retries left still owns its nonce.
+            let Some(saved) = row.try_get::<Option<serde_json::Value>, _>("receipt")? else {
+                continue;
+            };
             let observations = row.try_get::<Vec<serde_json::Value>, _>("observations")?;
             let mut merged = saved.clone();
             if observations.is_empty()
@@ -327,7 +341,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 continue;
             }
             let receipt: rpc::Receipt = serde_json::from_value(merged.clone())?;
-            let tx = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
+            let tx = verified.envelope();
             let proof = row
                 .try_get::<Option<serde_json::Value>, _>("proof")?
                 .unwrap_or_default();
@@ -339,8 +353,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                 serde_json::from_value(proof["block_gas_limit"].clone())?;
             let transaction_count: Option<u64> =
                 serde_json::from_value(proof["block_transaction_count"].clone())?;
-            let intent = serde_json::from_value(row.try_get("body")?)?;
-            if !receipt.matches_intent(&intent, *tx.tx_hash()) || !receipt.matches_envelope(&tx) {
+            if !verified.matches_intent(&receipt) || !receipt.matches_envelope(tx) {
                 dispute(
                     pool,
                     id,
@@ -348,7 +361,7 @@ pub async fn verify_saved_receipts(pool: &sqlx::PgPool) -> eyre::Result<()> {
                     "receipt_mismatch",
                 )
                 .await?;
-            } else if base.is_some_and(|fee| !receipt.matches_block_fee(&tx, fee)) {
+            } else if base.is_some_and(|fee| !receipt.matches_block_fee(tx, fee)) {
                 dispute(
                     pool,
                     id,
@@ -473,7 +486,8 @@ pub async fn observe(
     let evidence = json!({"receipt":value,"source":r.source()?});
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT stage,receipt,signed_bytes,EXISTS(SELECT FROM observations
+        "SELECT stage,receipt,chain,sender,body,nonce::text,hash,signed_bytes,execution_fee::text,fee_ceiling,
+            EXISTS(SELECT FROM observations
             WHERE request_id=$1 AND evidence->>'excluded_block_hash'=$2) AS excluded
          FROM intents WHERE id=$1 AND calls>0 AND owned FOR UPDATE",
     )
@@ -485,7 +499,12 @@ pub async fn observe(
     if stage == "disputed" {
         return Ok(None);
     }
-    if !r.matches_envelope(&rpc::signed_envelope(row.try_get("signed_bytes")?)?) {
+    let Some(signed) = attempt::verify(&row)? else {
+        tx.rollback().await?;
+        dispute(pool, id, evidence, "signed_attempt_mismatch").await?;
+        return Ok(None);
+    };
+    if !signed.matches_intent(&r) || !r.matches_envelope(signed.envelope()) {
         tx.rollback().await?;
         dispute(
             pool,
@@ -613,7 +632,7 @@ pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Resul
         .then(|| serde_json::from_value::<u64>(checkpoint["nonce"].clone()))
         .transpose()?;
     let row = sqlx::query(
-        "SELECT stage,body,receipt,canonicality,finality,nonce::text,signed_bytes,
+        "SELECT stage,receipt,canonicality,finality,chain,sender,body,nonce::text,hash,signed_bytes,execution_fee::text,fee_ceiling,
             CASE WHEN reason IN ('rechecking_block_fee','rechecking_block_gas') THEN
                 (SELECT evidence->>'block_hash' FROM observations WHERE request_id=$1 AND evidence->>'finality'='finalized'
                  ORDER BY seq DESC LIMIT 1) END AS published_block
@@ -634,15 +653,19 @@ pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Resul
     {
         return Ok(());
     }
-    let signed = rpc::signed_envelope(row.try_get("signed_bytes")?)?;
-    let intent = serde_json::from_value(row.try_get("body")?)?;
-    if !r.matches_intent(&intent, *signed.tx_hash()) {
+    let Some(verified) = attempt::verify(&row)? else {
+        tx.rollback().await?;
+        attempt::dispute(pool, id).await?;
+        return Ok(());
+    };
+    if !verified.matches_intent(r) {
         tx.rollback().await?;
         dispute(pool, id, json!({"invalid_receipt":r}), "receipt_mismatch").await?;
         return Ok(());
     }
+    let signed = verified.envelope();
     let transaction_count = u64::try_from(block.transactions.len())?;
-    if !r.matches_envelope(&signed)
+    if !r.matches_envelope(signed)
         || (canonical
             && !r.fits_block_gas(
                 signed.gas_limit(),
@@ -655,7 +678,7 @@ pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Resul
         dispute(pool, id, json!({"invalid_receipt":r, "block_gas_used":block.gas_used,"block_gas_limit":block.gas_limit}), "receipt_gas_conflict").await?;
         return Ok(());
     }
-    if canonical && !r.matches_block_fee(&signed, block.base_fee_per_gas) {
+    if canonical && !r.matches_block_fee(signed, block.base_fee_per_gas) {
         tx.rollback().await?;
         dispute(
             pool,
@@ -666,7 +689,7 @@ pub(crate) async fn assess(proof: worker::branch::Assessment<'_>) -> eyre::Resul
         .await?;
         return Ok(());
     }
-    let slot = row.try_get::<String, _>("nonce")?.parse::<u64>()?;
+    let slot = signed.nonce();
     if canonical && finalized_nonce.is_some_and(|n| n <= slot) {
         tx.rollback().await?;
         dispute(

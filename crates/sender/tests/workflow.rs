@@ -711,6 +711,113 @@ async fn predecessor_deadline_and_legacy_age_are_visible_before_the_next_pass() 
     f.close().await
 }
 
+/// A valid saved signature must not authorize dispatch for a different recovered intent.
+#[tokio::test]
+async fn recovered_signature_must_match_the_stored_intent() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = defer_first_claim(&f).await?;
+    sqlx::raw_sql(
+        "DROP TRIGGER defer_claim ON intents;
+         UPDATE intents SET body=jsonb_set(body,'{value}','\"0\"'::jsonb) WHERE idem_key='first'",
+    )
+    .execute(&f.pool)
+    .await?;
+    let profiles = LaneFixture::configured_lane(&f.rpc_url, 1)?;
+    let (app, lane) = LaneFixture::restore(&f.pool, profiles).await?;
+    lane.send_once().await?;
+    assert!(f.node.lock().expect("fixture").sends.is_empty());
+    let view = get(&app, &path).await?;
+    assert_eq!(view["broadcast_calls"], 0);
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "signed_attempt_mismatch");
+    assert_eq!(view["lane_frozen"], true);
+    f.close().await
+}
+
+/// Simulate a changed row at the claim itself. A rejected permit must roll back its call slot.
+#[tokio::test]
+async fn first_claim_checks_the_returned_signed_attempt_before_commit() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION change_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.execution_fee := OLD.execution_fee-1; RETURN NEW; END $$;
+         CREATE TRIGGER change_claim BEFORE UPDATE OF calls ON intents FOR EACH ROW
+            EXECUTE FUNCTION change_claim()",
+    )
+    .execute(&f.pool)
+    .await?;
+    let path = submit_and_send(&f, "changed-claim").await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["broadcast_calls"], 0);
+    assert_eq!(view["reason"], "signed_attempt_mismatch");
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["lane_frozen"], true);
+    assert!(f.node.lock().expect("fixture").sends.is_empty());
+    f.close().await
+}
+
+/// Exhausted attempts may never be retried. Detect corrupted bindings before serving their hashes.
+#[tokio::test]
+async fn restart_checks_signed_attempts_even_without_receipts_or_calls_left() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let hash = submit_and_send(&f, "wrong-hash").await?;
+    let bytes = submit_and_send(&f, "truncated").await?;
+    let cap = submit_and_send(&f, "cap").await?;
+    sqlx::raw_sql(
+        "UPDATE intents SET hash='0x'||repeat('0',64) WHERE idem_key='wrong-hash';
+         UPDATE intents SET signed_bytes=decode('02','hex') WHERE idem_key='truncated';
+         UPDATE intents SET body=jsonb_set(body,'{execution_fee_ceiling_wei}','\"1\"') WHERE idem_key='cap'",
+    )
+    .execute(&f.pool)
+    .await?;
+    let app = f.reopen().await?;
+    for path in [hash, bytes, cap] {
+        let view = get(&app, &path).await?;
+        assert_eq!(view["stage"], "disputed");
+        assert_eq!(view["reason"], "signed_attempt_mismatch");
+        assert_eq!(view["lane_frozen"], true);
+        assert_eq!(view["broadcast_calls"], 1);
+    }
+    assert_eq!(f.node.lock().expect("fixture").sends.len(), 3);
+    f.close().await
+}
+
+/// A saved receipt cannot prove a different call, even if its hash and destination look valid.
+#[tokio::test]
+async fn restart_rejects_a_final_from_another_signed_attempt() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_finalize(&f).await?;
+    sqlx::query("UPDATE intents SET body=jsonb_set(body,'{data}','\"0xabcd\"')")
+        .execute(&f.pool)
+        .await?;
+    let app = f.reopen().await?;
+    let view = get(&app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "signed_attempt_mismatch");
+    assert_eq!(view["finality"], "unconfirmed");
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(get(&f.reopen().await?, &path).await?, view);
+    f.close().await
+}
+
+/// Do not expose provisional execution for an intent whose nonce changed after dispatch.
+#[tokio::test]
+async fn provisional_receipt_requires_the_original_signed_attempt() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let path = submit_and_send(&f, "corrupt-nonce").await?;
+    sqlx::query("UPDATE intents SET nonce=nonce+1")
+        .execute(&f.pool)
+        .await?;
+    f.node.lock().expect("fixture").mine();
+    f.lane.observe_once().await?;
+    let view = get(&f.app, &path).await?;
+    assert_eq!(view["stage"], "disputed");
+    assert_eq!(view["reason"], "signed_attempt_mismatch");
+    assert_eq!(view["lane_frozen"], true);
+    assert_eq!(view["receipt"], Value::Null);
+    f.close().await
+}
+
 /// Recovery must fund a higher surcharge before dispatch and preserve that hold if the profile gets
 /// cheaper.
 #[tokio::test]

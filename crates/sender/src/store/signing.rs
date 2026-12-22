@@ -194,11 +194,12 @@ impl<'pass> PreflightedIntent<'pass> {
             .try_get::<String, _>("fee_ceiling")?
             .parse::<primitives::U256>()?
             .min(l.ceiling);
+        let execution_fee = quote.execution();
         let hold = intent
             .value
-            .checked_add(quote.execution())
+            .checked_add(execution_fee)
             .and_then(|n| n.checked_add(l.surcharge));
-        if quote.execution() > ceiling || hold.is_none() {
+        if execution_fee > ceiling || hold.is_none() {
             sqlx::query("UPDATE intents SET stage='refused',reason='fee_or_amount_exceeds_authorization', revision=revision+1 WHERE id=$1")
             .bind(id).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -245,9 +246,9 @@ impl<'pass> PreflightedIntent<'pass> {
         let (bytes, hash) = quote.sign(&intent, l, nonce);
         sqlx::query("UPDATE intents SET stage='signed',reason=NULL,owned=true,nonce=$2::text::numeric,native_hold=$3::text::numeric,
         signed_bytes=$4,hash=$5,execution_fee=$6::text::numeric,revision=revision+1 WHERE id=$1")
-        .bind(id).bind(nonce.to_string()).bind(hold.to_string()).bind(bytes).bind(hash.to_string()).bind(quote.execution().to_string()).execute(&mut *tx).await?;
+        .bind(id).bind(nonce.to_string()).bind(hold.to_string()).bind(bytes).bind(hash.to_string()).bind(execution_fee.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(Some(super::CommittedAttempt { id, pass }))
+        Ok(Some(super::CommittedAttempt { id, hash, pass }))
     }
 }
 
@@ -286,6 +287,7 @@ mod tests {
     /// Reusing a fixture key across networks must still produce a chain-specific signature.
     #[test]
     fn signed_intent_binds_the_configured_chain_and_sender() -> eyre::Result<()> {
+        use crate::store::attempt;
         use alloy::primitives;
         use serde_json::json;
 
@@ -311,7 +313,7 @@ mod tests {
                 "value":"17", "data":"0xabcd"
             }))?;
             let (bytes, hash) = quote.sign(&intent, lane, 7);
-            let tx = crate::rpc::signed_envelope(&bytes)?;
+            let tx = attempt::decode(&bytes, &intent, chain, 7, hash)?;
             assert_eq!(tx.chain_id(), Some(chain));
             assert_eq!(tx.recover_signer()?, sender);
             assert_eq!(tx.tx_hash(), &hash);
@@ -322,6 +324,12 @@ mod tests {
             assert_eq!(tx.gas_limit(), 25_200);
             assert_eq!(tx.max_fee_per_gas(), 12);
             assert_eq!(tx.max_priority_fee_per_gas(), Some(2));
+            let mut other = intent.clone();
+            other.sender = primitives::Address::ZERO;
+            assert!(attempt::decode(&bytes, &other, chain, 7, hash).is_err());
+            assert!(attempt::decode(&bytes, &intent, 1, 7, hash).is_err());
+            assert!(attempt::decode(&bytes, &intent, chain, 8, hash).is_err());
+            assert!(attempt::decode(&bytes, &intent, chain, 7, primitives::B256::ZERO).is_err());
             assert_eq!(quote.sign(&intent, lane, 7), (bytes, hash));
         }
         Ok(())

@@ -67,12 +67,19 @@ impl<'pass> super::CommittedAttempt<'pass> {
             AND nonce >= $8::text::numeric AND (calls>0 OR nonce-$8::text::numeric = (SELECT count(*) FROM intents p
                 WHERE p.chain=owner.chain AND p.sender=owner.sender AND p.owned AND p.calls>0
                   AND p.nonce >= $8::text::numeric AND p.nonce < owner.nonce))
-            RETURNING calls,signed_bytes,hash,greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
+            RETURNING calls,chain,sender,body,nonce::text,hash,signed_bytes,execution_fee::text,fee_ceiling,
+                greatest(0, cutoff_ms-floor(extract(epoch from clock_timestamp())*1000)::bigint) AS remaining_ms")
             .bind(self.id).bind(l.chain.to_string()).bind(l.address.to_string()).bind(head.height.to_string()).bind(l.retry_heads.to_string())
             .bind(l.ceiling.to_string()).bind(l.surcharge.to_string()).bind(finalized_nonce.to_string()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
+        // Verify the exact row returned by the debit before it can commit or mint a permit.
+        let hash = self.hash;
+        if super::attempt::verify(&row)?.is_none_or(|a| a.envelope().tx_hash() != &hash) {
+            tx.rollback().await?;
+            super::attempt::dispute(pool, self.id).await?;
+            return Ok(None);
+        }
         let bytes: Vec<u8> = row.try_get("signed_bytes")?;
-        let hash = row.try_get::<String, _>("hash")?.parse()?;
         let remaining = u64::try_from(row.try_get::<i64, _>("remaining_ms")?)?;
         let deadline = started
             .checked_add(std::time::Duration::from_millis(remaining))

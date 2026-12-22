@@ -83,7 +83,7 @@ impl super::ConfiguredLanes {
                 lane.1
             );
         }
-        crate::store::verify_saved_receipts(&pool).await?;
+        crate::store::verify_saved_attempts(&pool).await?;
         for lane in self.profiles() {
             sqlx::query(
                 "INSERT INTO sender_lanes(chain,sender) VALUES($1,$2) ON CONFLICT DO NOTHING",

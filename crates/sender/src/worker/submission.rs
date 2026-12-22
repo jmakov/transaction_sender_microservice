@@ -1,6 +1,7 @@
 //! Estimate new intents and reconcile eligible attempts before claiming a dispatch.
 use super::{checkpoint, receipts};
 use crate::{config, model, rpc, store};
+use alloy::primitives;
 use futures_util::{StreamExt, stream};
 use sqlx::Row;
 
@@ -53,12 +54,13 @@ pub(crate) struct SendPass<'lane> {
 pub(crate) struct ReconciledAttempt<'pass> {
     pass: &'pass SendPass<'pass>,
     id: uuid::Uuid,
+    hash: primitives::B256,
 }
 
 impl<'pass> ReconciledAttempt<'pass> {
     /// Recover this row against the same head and fee policy that authorized the retry.
-    pub(crate) fn into_parts(self) -> (&'pass SendPass<'pass>, uuid::Uuid) {
-        (self.pass, self.id)
+    pub(crate) fn into_parts(self) -> (&'pass SendPass<'pass>, uuid::Uuid, primitives::B256) {
+        (self.pass, self.id, self.hash)
     }
 }
 
@@ -154,6 +156,10 @@ impl SendPass<'_> {
                 }
             }
         }
-        Ok(Some(ReconciledAttempt { pass: self, id }))
+        Ok(Some(ReconciledAttempt {
+            pass: self,
+            id,
+            hash,
+        }))
     }
 }
