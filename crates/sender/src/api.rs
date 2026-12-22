@@ -66,19 +66,25 @@ fn replay(
     }
     Ok(accepted(row.try_get("id")?))
 }
+/// Reject ambiguous replay identities before opening a database transaction.
+fn idempotency_key(headers: &http::HeaderMap) -> Result<&str, Error> {
+    let mut keys = headers.get_all("Idempotency-Key").iter();
+    match (keys.next(), keys.next()) {
+        (Some(key), None) if (1..=128).contains(&key.len()) => key
+            .to_str()
+            .map_err(|_| Error::Client(http::StatusCode::BAD_REQUEST, "invalid Idempotency-Key")),
+        _ => Err(Error::Client(
+            http::StatusCode::BAD_REQUEST,
+            "expected one Idempotency-Key (1 to 128 characters)",
+        )),
+    }
+}
 async fn admit(
     extract::State(state): extract::State<State>,
     headers: http::HeaderMap,
     axum::Json(intent): axum::Json<model::Intent>,
 ) -> Result<response::Response, Error> {
-    let key = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty() && v.len() <= 128)
-        .ok_or(Error::Client(
-            http::StatusCode::BAD_REQUEST,
-            "expected Idempotency-Key (1 to 128 characters)",
-        ))?;
+    let key = idempotency_key(&headers)?;
     let body = serde_json::to_value(&intent)?;
     let mut tx = state.pool().begin().await?;
     const REPLAY: &str = "SELECT id,body FROM intents WHERE idem_key=$1";
@@ -211,6 +217,29 @@ async fn status(
 /// Exercise admission limits without a database or a live sender.
 #[cfg(test)]
 mod tests {
+    /// Boundary lengths and duplicate fields must be handled before a key can own an intent.
+    #[test]
+    fn exactly_one_valid_idempotency_key_is_required() -> eyre::Result<()> {
+        use axum::http;
+
+        let mut headers = http::HeaderMap::new();
+        assert!(super::idempotency_key(&headers).is_err());
+        for value in ["", &"a".repeat(129), "é"] {
+            headers.insert(
+                "Idempotency-Key",
+                http::HeaderValue::from_bytes(value.as_bytes())?,
+            );
+            assert!(super::idempotency_key(&headers).is_err());
+        }
+        for value in ["a", &"b".repeat(128)] {
+            headers.insert("Idempotency-Key", value.parse()?);
+            assert_eq!(super::idempotency_key(&headers)?, value);
+            headers.append("idempotency-key", value.parse()?);
+            assert!(super::idempotency_key(&headers).is_err());
+        }
+        Ok(())
+    }
+
     /// Inclusion frees a send slot while the outstanding limit still bounds observation work.
     #[test]
     fn send_and_observation_limits_are_independent() {

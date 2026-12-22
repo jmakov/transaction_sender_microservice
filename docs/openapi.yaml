@@ -23,7 +23,7 @@ paths:
         - name: Idempotency-Key
           in: header
           required: true
-          description: A caller-chosen key, unique across the sender service, 1–128 ASCII bytes.
+          description: Send this header exactly once. Choose a service-wide unique key of 1–128 ASCII bytes.
           schema: {type: string, minLength: 1, maxLength: 128, pattern: '^[\u0009\u0020-\u007e]+$'}
           example: fill-42
       requestBody:
@@ -55,7 +55,7 @@ paths:
               schema: {$ref: '#/components/schemas/Admission'}
               example: {id: 00000000-0000-4000-8000-000000000042}
         '400':
-          description: Invalid or missing idempotency key (JSON), or malformed JSON syntax (plain text).
+          description: Missing, repeated or invalid idempotency key (JSON), or malformed JSON syntax (plain text).
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
             text/plain: {schema: {type: string}}

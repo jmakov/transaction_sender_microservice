@@ -65,7 +65,7 @@ id=$(curl -fsS "$api/transactions" \
 curl -fsS "$api/transactions/$id" | jq '{stage, reason, active_sends, attempt_hashes, canonicality, finality, receipt}'
 ```
 
-`202 Accepted` means PostgreSQL committed the request. Repeat the GET to follow it. If the POST response is lost, resend the same body and key to recover the ID. Changing the body under that key returns `409`. Use a new key for a new intent.
+`202 Accepted` means PostgreSQL committed the request. Repeat the GET to follow it. Send exactly one `Idempotency-Key` header. If the POST response is lost, resend the same body and key to recover the ID. Changing the body under that key returns `409`. Use a new key for a new intent.
 
 `included` is provisional. At `final`, receipt status `0x1` means EVM success and `0x0` means revert. A transaction that never lands can remain `tracking` with `active_sends: false`. [Interpret a stalled request](docs/running.md#diagnose-a-request) before resubmitting.
 
@@ -73,7 +73,7 @@ curl -fsS "$api/transactions/$id" | jq '{stage, reason, active_sends, attempt_ha
 
 - **Concurrency.** Each chain and sender pair owns a nonce sequence. The first committed dispatch claim for nonce `n` opens `n+1`. Independent transactions can share a block while finality checks continue separately.
 - **Recovery.** Persist signed bytes before dispatch. Charge one durable call slot before each send. A crash can waste a slot, but restart cannot exceed the budget. Replays use identical bytes.
-- **Tradeoffs.** Polling works over HTTP and survives missed updates at the cost of extra reads and detection delay. Reserving native funds against a finalized balance reduces available capital during finality stalls.
+- **Tradeoffs.** Asynchronous submission keeps slow RPCs and finality waits out of the POST. Polling survives disconnects at the cost of extra reads and detection delay. Reserving native funds against a finalized balance reduces available capital during finality stalls.
 - **Assumptions.** Run one instance per database, give it exclusive control of its accounts and restrict loopback access to trusted clients. The solver verifies business effects and manages tokens. Settlement authorization stays downstream.
 
 ### What I would improve

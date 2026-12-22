@@ -3416,3 +3416,23 @@ async fn restart_keeps_final_when_the_pinned_anchor_precedes_the_checkpoint() ->
     assert_eq!(get(&app, &path).await?, original);
     f.close().await
 }
+
+/// Ambiguous retry keys must not bind the request under whichever header arrived first.
+#[tokio::test]
+async fn repeated_idempotency_headers_never_admit_work() -> eyre::Result<()> {
+    let f = LaneFixture::new(1).await?;
+    let request = http::Request::post("/transactions")
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", "one")
+        .header("Idempotency-Key", "two")
+        .body(body::Body::from(
+            intent("slow", address(KEY_A)?).to_string(),
+        ))?;
+    let response = f.app.clone().oneshot(request).await?;
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM intents")
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(count, 0);
+    f.close().await
+}
