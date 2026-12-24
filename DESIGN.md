@@ -26,6 +26,8 @@ Each caller chooses its account and saves one idempotency key and exact terms pe
 
 Poll `GET /transactions/{id}` for increasing revisions, hashes and receipts. Use the Writer for current status. Inclusion is provisional until network finality. Verify the intended effect separately. Reverts can cost fees. Block dependent steps on disputed evidence.
 
+Bind retry policy and threshold at funding. Disable hidden retries. Log initial, retry and replacement permits before release. Preserve counts, outcomes and retry times across failover.
+
 ---
 
 ## Solver latency
@@ -47,16 +49,19 @@ A 240 µs cold key read overlapping 180 µs of Preflight adds 60 µs. With 100 �
 
 ## Failure scenarios
 
-**“No transaction is sent twice.”** A crash before broadcast and a lost reply after receipt can leave identical records. Blocking gives the caller a timeout either way. Enforce one permit per step across providers. Disable hidden retries. This can strand an accepted step indefinitely.
+**Would blocking help?** A crash before broadcast and a lost reply after node receipt can leave the same permit and caller timeout. “No transaction is sent twice” allows one permit per step across providers and can strand accepted work.
 
-**Proposed exception.** Repeated RPCs require explicit permission and proof of at most one finalized execution. Reconcile first. Retry authorized identical bytes with exponential backoff and jitter. Log attempts, outcomes and retry times. Charge each permit before release. One configurable lifetime cap counts initial, retry and replacement permits across failover. Crashes can exhaust it without sending. At the cap, stop sends, alert and track unresolved steps with holds intact.
+**Both alternatives can repeat an RPC.** Require explicit permission and proof of at most one finalized execution. Reconcile first. Retry authorized identical bytes with exponential backoff and jitter.
+
+- **2a · Hard lifetime cap.** With a cap of four, four crashes can exhaust every permit before any RPC. At the cap, stop sends, alert and track with holds intact.
+- **2b · Retry while authorized.** Alert at four without a count limit. A fifth permit could enable the first call or repeat one. End retries on handoff, stop or expiry.
 
 | Failure | EVM Transaction Sender | Caller sees |
 | --- | --- | --- |
 | Broadcast timeout | Check hash and nonce across providers. Silence proves nothing. Hold funds and nonce. | Delivery unknown under the same ID. |
-| Crash after signing | Resolve the dispatch commit. Recover stored bytes. Re-sign only if release was impossible. | Pending, or unknown if bytes could have escaped. |
-| Pool drains | Honor existing holds. Freeze spending on unexplained deficits. | Funded fills retain priority. New uncovered requests fail with a shortfall. |
-| Gas spikes | Under the exception, raise fees automatically within a funded, preapproved cap. Require mutually exclusive versions on the same chain, account and nonce. Otherwise wait. | Blocking nonce, all hashes and one settlement. |
+| Crash after signing | Resolve the dispatch commit. Reuse stored bytes. Re-sign only if release was impossible. | Pending or delivery unknown. |
+| Pool drains | Honor existing holds. Reject uncovered work. Freeze spending on unexplained deficits. | Funded fills keep priority. New callers see the shortfall. |
+| Gas spikes | With rebroadcast permission, raise fees automatically within a funded, preapproved cap. Require mutually exclusive versions on the same chain, account and nonce. | Blocking nonce, all hashes and one settlement. |
 | Old Gateway survives a partition | Fence every old route before takeover to prevent concurrent sends. | Dispatch paused until isolation is proven. |
 | Reorg removes inclusion | Retract provisional evidence and retain holds to prevent false credit. | Higher revision. Block the dependent step. |
 
@@ -78,7 +83,7 @@ A 240 µs cold key read overlapping 180 µs of Preflight adds 60 µs. With 100 �
 
 1. **Secure and measure.** Keep PostgreSQL. Authenticate callers and persist their steps. Preserve Part 1’s intent-only `202` for legacy IDs. Verify same-key recovery after lost replies. Establish the 10× baseline.
 2. **Remove polling delay.** Wake workers on commit. Keep a recovery scan. Kill a worker after commit and require every pending ID to resurface. Compare queue delay and p99 with Part 1’s 250 ms polling.
-3. **Add funded admission on PostgreSQL.** Pause affected accounts and reconcile existing holds under one authority. Isolate signing and make the Gateway the sole broadcaster. Race the last unit, nonce claims and stops. Require zero unauthorized releases. Crash after the last permit and verify no extra send.
+3. **Add funded admission on PostgreSQL.** Pause affected accounts and reconcile existing holds under one authority. Isolate signing and make the Gateway the sole broadcaster. Race the last unit, nonce claims and stops. Require zero unauthorized releases. Crash at the threshold and verify both recovery policies.
 4. **Prove the storage choice.** Test synchronous replicated PostgreSQL first. Keep it if it meets latency and recovery goals with less operational work. Otherwise replay into the proposed log with signing and egress disabled. Require matching keys, nonces, balances and holds through zone loss.
 5. **If switching stores**, pause admissions and fence old routes. Transfer keys, nonces, holds, signed bytes, attempt counters and retry times exactly once. Apply queued durable stops before release. Abort on any mismatch. Two live writers could spend the same balance.
 6. **Expand by workload.** Ramp Solver on measured p99 and availability. Enable Rebalancing after end-to-end reconciliation and Treasury after racing stops against release. Defer fee replacement until authorized and tested for one settlement across all versions.
