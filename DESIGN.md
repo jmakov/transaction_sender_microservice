@@ -6,11 +6,11 @@
 
 **Why one active host?** Assume 10× means 3,000 requests/s across all networks and hundreds of accounts. Solver, Rebalancing and Treasury remain separate services. They call EVM Transaction Sender over bounded shared-memory queues. This saves network hops but a host failure interrupts all four services. Keep a full-capacity warm host in each of two other zones.
 
-**What runs in parallel?** Workers check and sign independent requests concurrently. One elected Writer inside EVM Transaction Sender orders spending decisions. At 3,000 steps/s, funding, dispatch and settlement need at least 9,000 decisions/s. Overlap replication for independent steps. Split state only if the Writer limits throughput. Account shards would still need to coordinate access to shared pools.
+**What runs in parallel?** Workers submit commands asynchronously. While fill A waits for replication, a worker can check fill B. One elected Writer inside EVM Transaction Sender orders competing spends. At 3,000 steps/s, funding, dispatch and settlement need at least 9,000 decisions/s. Split state only if the Writer limits throughput. Account shards still need to coordinate shared pools.
 
 **What if Solver floods the service?** Bound queues by caller and account. Share capacity across workloads and lend unused slots. Strict Solver priority could starve withdrawals. Reserve separate capacity for stops, recovery and settlement.
 
-**Which data can we trust?** Each host has a replica of one Raft log. Commit on two hosts before acknowledging a step so a lost zone cannot erase it. Keep hot balances and pending work in RAM. Recover from a verified snapshot and replay later committed entries. The reporting database updates asynchronously and may be offline. It cannot authorize spending or prove a key is unused.
+**Which data can we trust?** Run one Aeron Cluster member per zone for ordering, replication and failover. Require disk sync on two hosts to survive power loss. Each replica applies committed commands to hot state in RAM. Recover from a verified snapshot and replay later committed entries. ClickHouse receives history asynchronously for reporting. It cannot authorize spending or prove a key is unused.
 
 **When can we use the next nonce?** A nonce is an account’s transaction number on one network. Reserve 43 only after recording a node’s acknowledgement of 42’s hash or verifying its inclusion. Keep 42’s funds reserved until settlement or proof it can never execute. Pause that account on unexplained gaps.
 
@@ -20,7 +20,7 @@
 
 ## Contract with the three systems
 
-**What does `202` mean?** Part 1 IDs prove only that a request was recorded. The new API version reserves the amount, maximum fees and required nonce for one step. It may still be unsent. Once funding commits, EVM Transaction Sender owns recovery even if the caller disconnects.
+**What does `202` mean?** Part 1 IDs prove only that a request was recorded. The new API version confirms the amount, maximum fees and required nonce are reserved. The step may still be unsent. Once funding succeeds, EVM Transaction Sender owns recovery even if the caller disconnects.
 
 **Lost the reply?** Before submitting, callers durably save the idempotency key, network, account and terms. The Writer binds each key to its caller and one operation ID across all accounts. Replaying a funded step returns that ID even at capacity and grants no new broadcast. Changed terms, network or account return `409`. If status is unavailable, retry the same key later.
 
@@ -47,9 +47,9 @@
 | Dispatch | 100 µs | Commit the exact signed bytes, hash and one-use broadcast permit. |
 | Gateway | 70 µs | Recheck owner, permit, approval, limits, stop and expiry at release. |
 
-**Why two commits?** The first protects the caller’s reservation before signing. The second saves the exact bytes for recovery even after key rotation. At ~1 ms per cross-zone round trip, two rounds turn **670 µs** into **~2.67 ms elapsed** before queues. We retain both durability guarantees.
+**Why wait for two commits?** Aeron can queue both a fill and a withdrawal for the last unit. Wait for successful funding before `202` or signing. The second commit saves the exact bytes and permit before release so recovery works after key rotation. Otherwise a crash could hide a live payment. At ~1 ms per zone round trip, two rounds turn **670 µs** into **~2.67 ms elapsed** before queues.
 
-**Where is the risk?** That leaves 330 µs for waits and variation. At an assumed 190 µs per commit with synchronous PostgreSQL, the total rises to 850 µs before queues. Dedicated Rust workers and preallocated buffers trade idle cores for less scheduling and allocation jitter than a shared pool. Neither estimate proves p99.
+**Where is the risk?** Each 100 µs commit budget covers local messaging, disk sync, applying the command and returning the decision. At 190 µs each, the total rises to 850 µs before queues. Dedicated Rust workers and preallocated buffers trade idle cores for less jitter. Count Java Writer pauses too. Neither estimate proves p99.
 
 **How would we verify it?** Keep arrivals at 10× during slowdowns. Include live checks, disk reads and failover. Compare bursts on one account with contention on a shared pool. Trace queue entry, dequeue, both commits and release with monotonic clocks. Report elapsed and adjusted p99 from individual traces, clock uncertainty, stale checks, refusals and unsent work.
 
@@ -96,6 +96,6 @@
 2. **Colocate unchanged services.** Keep APIs and PostgreSQL. Replay identical traffic and Solver searches. Compare p99, throughput, queue age and refusals. Undo placement if contention offsets savings. After host loss, stay paused until only one host can send.
 3. **Make EVM Transaction Sender nonblocking.** Wake workers on commit. Delay an RPC and verify other accounts progress. Drop a notification and kill the worker after commit. Recover every pending ID. Compare p99 with polling. If recovery fails, restore the previous worker under the same authority and rescan.
 4. **Separate signing from release.** Only the Protected signer holds keys. Keep dispatch paused until old connections cannot send and each release requires a durable permit.
-5. **Rehearse shared funding.** Replay all spends without signing or RPC. Race for the last unit, lose either commit reply and recover after zone loss with reporting offline. Verify one ID per key, one owner per nonce, all holds and p99. Discard mismatched copies. Keep synchronous PostgreSQL if it meets the same durability, recovery and latency goals more simply.
+5. **Rehearse shared funding.** Replay all spends on Aeron Cluster without signing or RPC. Race for the last unit, lose either commit reply and recover after zone loss with ClickHouse offline. Test power loss during log rotation. Verify one ID per key, one owner per nonce, all holds and p99. Discard mismatched copies.
 6. **Transfer control once.** Pause competing spends. Retire old writers and senders. Import outstanding IDs, keys, holds, nonces, signed attempts, retry schedules, approvals and stops. Stay paused until balances and pending IDs match and only EVM Transaction Sender controls funds. Recover accepted work first.
 7. **Expand gradually.** Upgrade followers individually and verify replay. Start with limited Solver traffic. Add Rebalancing after proving reconciliation, Treasury after racing stops against release and fee replacement after proving one settlement across versions. On safety, p99, refusal or availability regressions, halt new use while preserving recovery and stops. Roll back only against current committed history. An old snapshot alone could make a payment look unsent.
